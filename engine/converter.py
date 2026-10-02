@@ -56,7 +56,7 @@ class ScannerEngine:
         except Exception as e:
             raise e
 
-    def get_previews(self, file_path):
+    def get_previews(self, file_path, max_width=1200):
         """Generate base64 images of all pages in the document"""
         try:
             if file_path.lower().endswith(('.jpg', '.jpeg', '.png')):
@@ -74,10 +74,12 @@ class ScannerEngine:
             for img in images:
                 buf = io.BytesIO()
                 # Resize if page is too large for preview
-                if img.width > 1200:
-                    ratio = 1200 / img.width
-                    img = img.resize((1200, int(img.height * ratio)), Image.Resampling.LANCZOS)
-                
+                if img.width > max_width:
+                    ratio = max_width / img.width
+                    img = img.resize((max_width, int(img.height * ratio)), Image.Resampling.LANCZOS)
+
+                if img.mode != 'RGB':
+                    img = img.convert('RGB')
                 img.save(buf, format='JPEG', quality=70)
                 base64_img = base64.b64encode(buf.getvalue()).decode('utf-8')
                 previews.append(f"data:image/jpeg;base64,{base64_img}")
@@ -93,6 +95,161 @@ class ScannerEngine:
         temp_pdf = os.path.splitext(docx_path)[0] + "_temp.pdf"
         convert_docx(docx_path, temp_pdf)
         return temp_pdf
+
+    def pdf_to_images(self, file_path, output_folder, dpi=200, image_format="jpg"):
+        """Export every page of a PDF/DOCX as an individual JPG/PNG file."""
+        base_name = os.path.splitext(os.path.basename(file_path))[0]
+        print(json.dumps({"event": "progress", "data": {"message": f"Leyendo {base_name}...", "percentage": 10}}))
+
+        temp_pdf = None
+        try:
+            if file_path.lower().endswith('.docx'):
+                temp_pdf = self._docx_to_pdf(file_path)
+                source_pdf = temp_pdf
+            else:
+                source_pdf = file_path
+
+            images = convert_from_path(source_pdf, dpi=dpi, poppler_path=self.poppler_path)
+            if not images:
+                raise Exception("El documento no tiene páginas.")
+
+            # Dedicated folder per document so pages never overwrite each other
+            target_dir = os.path.join(output_folder, f"{base_name}_{image_format.upper()}")
+            counter = 1
+            while os.path.exists(target_dir):
+                target_dir = os.path.join(output_folder, f"{base_name}_{image_format.upper()}_{counter}")
+                counter += 1
+            os.makedirs(target_dir)
+
+            total = len(images)
+            pad = max(2, len(str(total)))
+            ext = "png" if image_format.lower() == "png" else "jpg"
+
+            for i, img in enumerate(images):
+                page_no = str(i + 1).zfill(pad)
+                out_path = os.path.join(target_dir, f"{base_name}_pag{page_no}.{ext}")
+
+                if ext == "png":
+                    img.save(out_path, format="PNG")
+                else:
+                    if img.mode != 'RGB':
+                        img = img.convert('RGB')
+                    img.save(out_path, format="JPEG", quality=92, subsampling=0)
+
+                pct = 10 + int((i + 1) / total * 85)
+                print(json.dumps({"event": "progress", "data": {
+                    "message": f"Página {i + 1} de {total}", "percentage": pct}}))
+
+            print(json.dumps({"event": "complete", "data": {"path": target_dir}}))
+
+        finally:
+            if temp_pdf and os.path.exists(temp_pdf):
+                try:
+                    os.remove(temp_pdf)
+                except OSError:
+                    pass
+
+    def build_pdf(self, pages, output_file):
+        """Build a PDF from an explicit list of {source, index} pages.
+
+        PDF pages are copied as-is (no rasterizing, no quality loss); images are
+        wrapped into a single-page PDF on the fly.
+        """
+        from pypdf import PdfReader, PdfWriter
+
+        if not pages:
+            raise Exception("No hay páginas seleccionadas.")
+
+        print(json.dumps({"event": "progress", "data": {"message": "Montando documento...", "percentage": 15}}))
+
+        IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif')
+        writer = PdfWriter()
+        readers = {}   # source path -> PdfReader (opened once)
+        total = len(pages)
+
+        for i, page in enumerate(pages):
+            source = page.get("source")
+            index = int(page.get("index", 0))
+
+            if not source or not os.path.exists(source):
+                raise Exception(f"No se encuentra el archivo: {source}")
+
+            if source not in readers:
+                if source.lower().endswith(IMAGE_EXTS):
+                    img = Image.open(source)
+                    # Fit the image into an A4 page so it matches the rest of
+                    # the document instead of inheriting the photo's own size.
+                    a4 = (img2pdf.mm_to_pt(210), img2pdf.mm_to_pt(297))
+                    layout = img2pdf.get_layout_fun(a4)
+                    pdf_bytes = img2pdf.convert(self._img_to_bytes(img), layout_fun=layout)
+                    readers[source] = PdfReader(io.BytesIO(pdf_bytes))
+                elif source.lower().endswith('.docx'):
+                    temp_pdf = self._docx_to_pdf(source)
+                    with open(temp_pdf, "rb") as fh:
+                        readers[source] = PdfReader(io.BytesIO(fh.read()))
+                    try:
+                        os.remove(temp_pdf)
+                    except OSError:
+                        pass
+                else:
+                    readers[source] = PdfReader(source)
+
+            reader = readers[source]
+            if index < 0 or index >= len(reader.pages):
+                raise Exception(f"Página {index + 1} inexistente en {os.path.basename(source)}")
+
+            writer.add_page(reader.pages[index])
+
+            pct = 15 + int((i + 1) / total * 70)
+            print(json.dumps({"event": "progress", "data": {
+                "message": f"Añadiendo página {i + 1} de {total}", "percentage": pct}}))
+
+        print(json.dumps({"event": "progress", "data": {"message": "Guardando...", "percentage": 92}}))
+
+        with open(output_file, "wb") as f:
+            writer.write(f)
+        writer.close()
+
+        print(json.dumps({"event": "complete", "data": {"path": output_file}}))
+
+    def merge_pdfs(self, file_paths, output_folder):
+        print(json.dumps({"event": "progress", "data": {"message": "Merging PDFs...", "percentage": 20}}))
+        from pypdf import PdfWriter
+        try:
+            merger = PdfWriter()
+            IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif')
+
+            for path in file_paths:
+                if not os.path.exists(path):
+                    continue
+
+                if path.lower().endswith(IMAGE_EXTS):
+                    # Convert image to in-memory PDF first
+                    img = Image.open(path)
+                    if img.mode != 'RGB':
+                        img = img.convert('RGB')
+                    pdf_bytes = img2pdf.convert(self._img_to_bytes(img))
+                    merger.append(io.BytesIO(pdf_bytes))
+                else:
+                    merger.append(path)
+
+            output_path = os.path.join(output_folder, "merged_document.pdf")
+
+            # Ensure unique name
+            counter = 1
+            base = "merged_document"
+            while os.path.exists(output_path):
+                output_path = os.path.join(output_folder, f"{base}_{counter}.pdf")
+                counter += 1
+
+            with open(output_path, "wb") as f:
+                merger.write(f)
+
+            merger.close()
+            print(json.dumps({"event": "complete", "data": {"path": output_path}}))
+
+        except Exception as e:
+            raise e
 
     def _img_to_bytes(self, img):
         # Ensure RGB
@@ -324,93 +481,141 @@ class SignerEngine(ScannerEngine):
         
         return result
 
-    def sign_and_rasterize(self, pdf_path, signature_path, output_folder, dni_front=None, dni_back=None, custom_coords=None):
+    def sign_and_rasterize(self, pdf_path, signature_path, output_folder, dni_front=None, dni_back=None, custom_coords=None, attachment_path=None, output_file=None, extra_files=None, signature_page=None, signature_width=None, signature_rotation=None):
         print(json.dumps({"event": "progress", "data": {"message": "Analyzing document...", "percentage": 10}}))
-        
+
+        IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif')
+        is_no_doc = os.path.isdir(pdf_path)          # '.' sentinel → no main document
+        is_image_input = not is_no_doc and pdf_path.lower().endswith(IMAGE_EXTS)
+
         temp_pdf = None
-        if pdf_path.lower().endswith('.docx'):
+        if not is_no_doc and not is_image_input and pdf_path.lower().endswith('.docx'):
             print(json.dumps({"event": "progress", "data": {"message": "Converting DOCX...", "percentage": 15}}))
             temp_pdf = self._docx_to_pdf(pdf_path)
             pdf_path = temp_pdf
-            
+
         try:
-            # 1. Convert PDF to Images
+            # 1. Load/convert main document to images
             print(json.dumps({"event": "progress", "data": {"message": "Rasterizing...", "percentage": 30}}))
-            images = convert_from_path(pdf_path, poppler_path=self.poppler_path)
-            
+
+            if is_no_doc:
+                # No main document: start with a blank A4 page (will be discarded if not needed)
+                images = [Image.new("RGB", (2480, 3508), (255, 255, 255))]
+            elif is_image_input:
+                img = Image.open(pdf_path)
+                if img.mode != 'RGB':
+                    img = img.convert('RGB')
+                images = [img]
+            else:
+                images = convert_from_path(pdf_path, poppler_path=self.poppler_path)
+
             if not images:
                 raise Exception("No se pudo convertir el documento.")
-            
-            # 2. Find anchors on last page
-            last_page_idx = len(images) - 1
-            anchors = self._find_anchors_on_page(pdf_path, last_page_idx)
-            
-            # Check document type
-            is_anexo_cesion = False
-            for a in anchors:
-                if a[0] == "cedente":
-                    is_anexo_cesion = True
-                    break
-            
-            # 3. Load signature and colorize
-            signature = Image.open(signature_path).convert("RGBA")
-            signature = self._colorize_signature(signature)
-            
-            # 4. Composite Signature
-            img = images[last_page_idx]
-            from PIL import ImageChops
-            
-            # Determine placement
-            placements = []
-            if custom_coords:
-                # custom_coords is expected to be [rel_x, rel_y]
-                placements.append((custom_coords[0], custom_coords[1]))
-            elif anchors:
-                for a_type, rel_x, rel_y in anchors:
-                    if a_type == "cedente":
-                         # Anexo Cesión: Fixed position at 0.76 from top
-                         target_y_rel_top = 0.76
-                         target_x = 0.12  # Fixed X too
-                         placements.append((target_x, target_y_rel_top))
-                         break  # Only ONE signature for cedente
+
+            # Append extra files (additional image pages)
+            if extra_files:
+                for ef in extra_files:
+                    if not os.path.exists(ef):
+                        continue
+                    if ef.lower().endswith(IMAGE_EXTS):
+                        extra_img = Image.open(ef)
+                        if extra_img.mode != 'RGB':
+                            extra_img = extra_img.convert('RGB')
+                        images.append(extra_img)
                     else:
-                         # Anexo I (Fdo.:)
-                         target_y_rel_top = 0.64
-                         target_x = 0.10
-                         placements.append((target_x, target_y_rel_top))
-                         break  # Only ONE signature
+                        extra_pages = convert_from_path(ef, poppler_path=self.poppler_path)
+                        images.extend(extra_pages)
+
+            # 2. Decide target page for signature
+            last_page_idx = len(images) - 1
+            if signature_page is not None and 0 <= signature_page < len(images):
+                sig_page_idx = signature_page
             else:
-                # Fallback to fixed
-                placements.append((self.SIGNATURE_BOX["rel_x"], self.SIGNATURE_BOX["rel_y"]))
+                sig_page_idx = last_page_idx
 
-            # Create signature page layer
-            sig_page = Image.new("RGB", img.size, (255, 255, 255))
-            
-            for rel_x, rel_y_top in placements:
-                # Resize signature to fit a box (approx 30% width)
-                box_w = int(0.30 * img.width)
-                box_h = int(0.12 * img.height)
-                
-                sig_aspect = signature.width / signature.height
-                sig_w = box_w
-                sig_h = int(sig_w / sig_aspect)
-                if sig_h > box_h:
-                    sig_h = box_h
-                    sig_w = int(sig_h * sig_aspect)
-                
-                temp_sig = signature.resize((sig_w, sig_h), Image.Resampling.LANCZOS)
-                
-                px_x = int(rel_x * img.width)
-                px_y = int(rel_y_top * img.height)
-                
-                sig_page.paste(temp_sig, (px_x, px_y), temp_sig)
+            # Anchors only meaningful for PDF inputs AND when no custom position was given
+            anchors = []
+            if not is_image_input and not is_no_doc and custom_coords is None:
+                anchors = self._find_anchors_on_page(pdf_path, sig_page_idx)
 
-            # Multiply blend
-            images[last_page_idx] = ImageChops.multiply(img.convert("RGB"), sig_page)
-            
-            # 5. Handle DNI (Only for Anexo Cesión)
-            print(f"DEBUG DNI: is_anexo_cesion={is_anexo_cesion}, dni_front={dni_front}, dni_back={dni_back}", file=sys.stderr)
-            if is_anexo_cesion and (dni_front or dni_back):
+            # 3. Load signature and colorize (optional)
+            signature = None
+            if signature_path and os.path.exists(signature_path):
+                signature = Image.open(signature_path).convert("RGBA")
+                signature = self._colorize_signature(signature)
+
+            # 4. Composite Signature (only when provided)
+            img = images[sig_page_idx]
+            if signature:
+                from PIL import ImageChops
+
+                # Determine placement: (rel_x, rel_y, center_on_point)
+                # custom_coords: user explicitly clicked → signature is CENTERED on that point.
+                # anchors / fallback: top-left positioning (legacy behaviour).
+                placements = []
+                if custom_coords:
+                    placements.append((custom_coords[0], custom_coords[1], True))
+                elif anchors:
+                    for a_type, rel_x, rel_y in anchors:
+                        if a_type == "cedente":
+                            placements.append((0.12, 0.76, False))
+                            break
+                        else:
+                            placements.append((0.10, 0.64, False))
+                            break
+                else:
+                    placements.append((self.SIGNATURE_BOX["rel_x"], self.SIGNATURE_BOX["rel_y"], False))
+
+                sig_page = Image.new("RGB", img.size, (255, 255, 255))
+
+                for rel_x, rel_y, center_on_point in placements:
+                    sig_aspect = signature.width / signature.height
+
+                    if signature_width:
+                        # User resized the signature in the preview: honour that width
+                        # (relative to page width) and derive the height from the aspect.
+                        sig_w = max(1, int(signature_width * img.width))
+                        sig_h = max(1, int(sig_w / sig_aspect))
+                    else:
+                        box_w = int(0.30 * img.width)
+                        box_h = int(0.12 * img.height)
+
+                        sig_w = box_w
+                        sig_h = int(sig_w / sig_aspect)
+                        if sig_h > box_h:
+                            sig_h = box_h
+                            sig_w = int(sig_h * sig_aspect)
+
+                    temp_sig = signature.resize((sig_w, sig_h), Image.Resampling.LANCZOS)
+
+                    if signature_rotation:
+                        # The UI reports clockwise degrees; PIL rotates counter-clockwise.
+                        # expand=True grows the canvas so no corner gets cut off.
+                        temp_sig = temp_sig.rotate(
+                            -signature_rotation, expand=True,
+                            resample=Image.Resampling.BICUBIC)
+                        sig_w, sig_h = temp_sig.size
+
+                    if center_on_point:
+                        # Center signature on the user-clicked point. No clamping
+                        # here: the preview allows the edges to overflow and PIL
+                        # clips them the same way, so the PDF matches the preview.
+                        px_x = int(rel_x * img.width) - sig_w // 2
+                        px_y = int(rel_y * img.height) - sig_h // 2
+                    else:
+                        # Top-left at the anchor point, kept inside the page
+                        px_x = int(rel_x * img.width)
+                        px_y = int(rel_y * img.height)
+                        px_x = max(0, min(px_x, img.width - sig_w))
+                        px_y = max(0, min(px_y, img.height - sig_h))
+
+                    sig_page.paste(temp_sig, (px_x, px_y), temp_sig)
+
+                images[sig_page_idx] = ImageChops.multiply(img.convert("RGB"), sig_page)
+
+            # 5. Handle DNI (always when provided)
+            print(f"DEBUG DNI: dni_front={dni_front}, dni_back={dni_back}", file=sys.stderr)
+            if dni_front or dni_back:
                  print(json.dumps({"event": "progress", "data": {"message": "Processing DNI...", "percentage": 70}}))
                  dni_page = Image.new("RGB", images[0].size, (255, 255, 255)) # A4 White
                  
@@ -463,23 +668,42 @@ class SignerEngine(ScannerEngine):
                  else:
                      print(f"DEBUG: No DNI images were successfully added", file=sys.stderr)
 
+            # 6. Handle Extra Attachment
+            if attachment_path and os.path.exists(attachment_path):
+                 print(json.dumps({"event": "progress", "data": {"message": "Appending attachment...", "percentage": 85}}))
+                 try:
+                     extra_pages = convert_from_path(attachment_path, poppler_path=self.poppler_path)
+                     images.extend(extra_pages)
+                 except Exception as e:
+                     print(f"DEBUG: Error processing attachment: {e}", file=sys.stderr)
+ 
+            # If no main document, drop the blank placeholder now that DNI/attachment have been added
+            if is_no_doc and len(images) > 1:
+                images = images[1:]
+
+            if not images:
+                raise Exception("No hay contenido para generar el PDF. Añade un documento, DNI o adjunto.")
+
             print(json.dumps({"event": "progress", "data": {"message": "Saving...", "percentage": 90}}))
-            
-            # 6. Save as PDF
-            base_name = os.path.splitext(os.path.basename(pdf_path))[0] + "_signed"
-            output_full_path = os.path.join(output_folder, base_name + ".pdf")
-            
-            counter = 1
-            while os.path.exists(output_full_path):
-                output_full_path = os.path.join(output_folder, f"{base_name}_{counter}.pdf")
-                counter += 1
+
+            # 7. Save as PDF
+            if output_file:
+                output_full_path = output_file
+            else:
+                base_name = os.path.splitext(os.path.basename(pdf_path))[0] + "_signed"
+                output_full_path = os.path.join(output_folder, base_name + ".pdf")
+
+                counter = 1
+                while os.path.exists(output_full_path):
+                    output_full_path = os.path.join(output_folder, f"{base_name}_{counter}.pdf")
+                    counter += 1
             
             pdf_bytes = img2pdf.convert([self._img_to_bytes(img) for img in images])
             with open(output_full_path, "wb") as f:
                 f.write(pdf_bytes)
-
+ 
             print(json.dumps({"event": "complete", "data": {"path": output_full_path}}))
-
+ 
         finally:
             if temp_pdf and os.path.exists(temp_pdf):
                 os.remove(temp_pdf)

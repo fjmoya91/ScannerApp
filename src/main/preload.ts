@@ -1,34 +1,53 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
-// --------- Expose some API to the Renderer process ---------
-contextBridge.exposeInMainWorld('ipcRenderer', {
-    on(...args: Parameters<typeof ipcRenderer.on>) {
-        const [channel, listener] = args
-        return ipcRenderer.on(channel, (event, ...args) => listener(event, ...args))
-    },
-    off(...args: Parameters<typeof ipcRenderer.off>) {
-        const [channel, ...omit] = args
-        return ipcRenderer.off(channel, ...omit)
-    },
-    send(...args: Parameters<typeof ipcRenderer.send>) {
-        const [channel, ...omit] = args
-        return ipcRenderer.send(channel, ...omit)
-    },
-    invoke(...args: Parameters<typeof ipcRenderer.invoke>) {
-        const [channel, ...omit] = args
-        return ipcRenderer.invoke(channel, ...omit)
-    },
+const api = {
+    // ---- working document session ----
+    sessionState: () => ipcRenderer.invoke('session-state'),
+    closeSession: () => ipcRenderer.invoke('session-close'),
+    /** true si se puede tirar el trabajo sin guardar (o no había nada que perder) */
+    confirmDiscard: () => ipcRenderer.invoke('confirm-discard'),
+    undo: () => ipcRenderer.invoke('session-step', { direction: -1 }),
+    redo: () => ipcRenderer.invoke('session-step', { direction: 1 }),
 
-    // Specific API
+    // ---- engine operations ----
+    /** Document level: load, append, pages, stamp, dni, rasterize, export, save */
+    doc: (spec: any, name?: string) =>
+        ipcRenderer.send('doc-op', { command: 'doc', spec, name }),
+    /** Page contents: scan the text/image objects, or write them back */
+    edit: (spec: any) =>
+        ipcRenderer.send('doc-op', { command: 'edit', spec }),
+
+    // ---- dialogs / shell ----
     selectFolder: () => ipcRenderer.invoke('select-folder'),
-    convertFile: (filePath: string, outputDir: string) => ipcRenderer.send('convert-file', { filePath, outputDir }),
-    signFile: (filePath: string, signaturePath: string, outputDir: string, dniFront?: string, dniBack?: string, coords?: { x: number, y: number }) =>
-        ipcRenderer.send('sign-file', { filePath, signaturePath, outputDir, dniFront, dniBack, coords }),
-    previewFile: (filePath: string) => ipcRenderer.send('preview-file', { filePath }),
-    onConversionEvent: (callback: (data: any) => void) => {
-        ipcRenderer.on('conversion-event', (_, data) => callback(data));
+    selectSaveFile: (defaultName: string) =>
+        ipcRenderer.invoke('select-save-file', { defaultName }),
+    selectFiles: (options?: { images?: boolean }) =>
+        ipcRenderer.invoke('select-files', options ?? {}),
+    /** Deja una imagen dibujada en pantalla como fichero, para el motor */
+    saveTempImage: (dataUrl: string, name?: string) =>
+        ipcRenderer.invoke('save-temp-image', { dataUrl, name }),
+    // ---- firmar desde el móvil ----
+    phoneSignStart: () => ipcRenderer.invoke('phone-sign-start'),
+    phoneSignStop: () => ipcRenderer.invoke('phone-sign-stop'),
+    onPhoneSignature: (callback: (data: { dataUrl: string }) => void) => {
+        ipcRenderer.on('phone-signature', (_e, data) => callback(data))
     },
-    removeConversionListener: () => {
-        ipcRenderer.removeAllListeners('conversion-event');
-    }
-})
+    offPhoneSignature: () => ipcRenderer.removeAllListeners('phone-signature'),
+
+    openPath: (targetPath: string) => ipcRenderer.invoke('open-path', { targetPath }),
+    showInFolder: (targetPath: string) => ipcRenderer.invoke('show-in-folder', { targetPath }),
+
+    // ---- events ----
+    onEngineEvent: (callback: (data: any) => void) => {
+        ipcRenderer.on('engine-event', (_e, data) => callback(data))
+    },
+    onSessionChanged: (callback: (data: any) => void) => {
+        ipcRenderer.on('session-changed', (_e, data) => callback(data))
+    },
+    removeListeners: () => {
+        ipcRenderer.removeAllListeners('engine-event')
+        ipcRenderer.removeAllListeners('session-changed')
+    },
+}
+
+contextBridge.exposeInMainWorld('api', api)

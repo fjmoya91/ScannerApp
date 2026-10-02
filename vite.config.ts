@@ -4,14 +4,19 @@ import electron from 'vite-plugin-electron/simple'
 import react from '@vitejs/plugin-react'
 
 // https://vitejs.dev/config/
-export default defineConfig({
+//
+// `vite --mode browser` sirve el renderer SIN levantar Electron, para poder
+// probar en el navegador lo que no depende del motor (la firma a mano, por
+// ejemplo) antes de tocar la app de escritorio.
+export default defineConfig(({ mode }) => ({
+    base: './',
     build: {
         outDir: 'build/renderer',
         emptyOutDir: true,
     },
     plugins: [
         react(),
-        electron({
+        ...(mode === 'browser' ? [] : [electron({
             main: {
                 // Shortcut of `build.lib.entry`.
                 entry: 'src/main/main.ts',
@@ -24,6 +29,6 @@ export default defineConfig({
             // Ployfill the Electron and Node.js built-in modules for Renderer process.
             // See 👉 https://github.com/electron-vite/vite-plugin-electron-renderer
             renderer: {},
-        }),
+        })]),
     ],
-})
+}))

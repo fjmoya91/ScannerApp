@@ -1,436 +1,509 @@
-import { useState, useEffect, useRef } from 'react';
-import { DropZone } from './components/DropZone';
-import { FileRow } from './components/FileRow';
-import { FileItem } from './types';
-import { FolderOpen, Play, Check, PenTool, LayoutTemplate, Trash, Loader2 } from 'lucide-react';
-import { PdfPreview } from './components/PdfPreview';
+import { useEffect, useRef, useState } from 'react';
+import appLogo from './assets/app_logo.png';
+import { StartScreen } from './components/StartScreen';
+import { PagesTool } from './components/PagesTool';
+import { EditTool } from './components/EditTool';
+import { SignTool } from './components/SignTool';
+import { ExportTool } from './components/ExportTool';
+import { EraseTool } from './components/EraseTool';
+import {
+    DocInfo, EditorData, EngineEvent, EraseBatch, EraseBox, PagePreview, Progress, SessionState,
+} from './types';
+import {
+    Files, Type, PenTool, Download, Undo2, Redo2, Plus, X, Loader2, AlertTriangle, Save, Eraser,
+} from 'lucide-react';
 import clsx from 'clsx';
 
+type Tool = 'pages' | 'edit' | 'erase' | 'sign' | 'export';
+
+/** Ancho al que se pide la página para borrar: da para acercarla al 200 %. */
+const ERASE_PREVIEW = 1600;
+
+const EMPTY_SESSION: SessionState = {
+    open: false, name: null, path: null, version: 0, total: 0,
+    canUndo: false, canRedo: false, busy: null, dirty: false,
+};
+
+const TOOLS: { id: Tool; label: string; icon: JSX.Element; accent: string }[] = [
+    { id: 'pages', label: 'Páginas', icon: <Files className="w-5 h-5" />, accent: 'bg-amber-50 text-amber-600 ring-amber-100' },
+    { id: 'edit', label: 'Editar', icon: <Type className="w-5 h-5" />, accent: 'bg-sky-50 text-sky-600 ring-sky-100' },
+    { id: 'erase', label: 'Borrar', icon: <Eraser className="w-5 h-5" />, accent: 'bg-rose-50 text-rose-600 ring-rose-100' },
+    { id: 'sign', label: 'Firmar', icon: <PenTool className="w-5 h-5" />, accent: 'bg-indigo-50 text-indigo-600 ring-indigo-100' },
+    { id: 'export', label: 'Exportar', icon: <Download className="w-5 h-5" />, accent: 'bg-emerald-50 text-emerald-600 ring-emerald-100' },
+];
+
 function App() {
-    // Mode: 'scanner' | 'signer'
-    const [mode, setMode] = useState<'scanner' | 'signer'>('scanner');
+    const [session, setSession] = useState<SessionState>(EMPTY_SESSION);
+    const [info, setInfo] = useState<DocInfo | null>(null);
+    const [editor, setEditor] = useState<EditorData | null>(null);
+    const [preview, setPreview] = useState<PagePreview | null>(null);
+    const [tool, setTool] = useState<Tool>('pages');
+    const [pageIndex, setPageIndex] = useState(0);
+    const [progress, setProgress] = useState<Progress | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [warnings, setWarnings] = useState<string[]>([]);
+    const [lastOutput, setLastOutput] = useState<string | null>(null);
+    // Aparte del anterior: el panel de firma ofrece «ver» lo que ACABA de
+    // digitalizar. Con el compartido, guardar el PDF normal dejaba ahí un
+    // enlace a un fichero que no es la copia escaneada.
+    const [scannedOutput, setScannedOutput] = useState<string | null>(null);
+    // Sube cada vez que el motor termina de estampar. La herramienta de firma
+    // lo necesita para soltar la firma colocada: a partir de ahí ya forma parte
+    // del documento, y si no se soltara se vería dos veces.
+    const [stamped, setStamped] = useState(0);
+    // Zonas mandadas a borrar que el motor aún no ha devuelto, en el orden en
+    // que se mandaron: la cola del proceso principal las atiende en ese orden,
+    // así que cada aviso de «hecho» corresponde a la primera.
+    const [pendingErase, setPendingErase] = useState<EraseBatch[]>([]);
+    const eraseSeq = useRef(0);
+    const previewRef = useRef<PagePreview | null>(null);
+    previewRef.current = preview;
 
-    // Common State
-    const [files, setFiles] = useState<FileItem[]>([]);
-    const [outputDir, setOutputDir] = useState<string | null>(null);
-    const [isConverting, setIsConverting] = useState(false);
+    const busy = !!progress || !!session.busy;
+    const infoPathRef = useRef<string | null>(null);
+    infoPathRef.current = info?.path ?? null;
+    // La lista de páginas al día SIN esperar a que se pinte: dos avisos del
+    // motor seguidos pueden llegar antes del siguiente render, y el segundo
+    // necesita las miniaturas que trajo el primero.
+    const infoRef = useRef<DocInfo | null>(null);
+    const showInfo = (value: DocInfo | null) => {
+        infoRef.current = value;
+        setInfo(value);
+    };
 
-    // Signer State
-    const [signatureFile, setSignatureFile] = useState<File | null>(null);
-    const signatureInputRef = useRef<HTMLInputElement>(null);
-
-    // DNI State
-    const [dniFront, setDniFront] = useState<File | null>(null);
-    const [dniBack, setDniBack] = useState<File | null>(null);
-    const dniFrontInputRef = useRef<HTMLInputElement>(null);
-    const dniBackInputRef = useRef<HTMLInputElement>(null);
-
-    // Preview & Positioning State
-    const [previews, setPreviews] = useState<string[]>([]);
-    const [isPreviewLoading, setIsPreviewLoading] = useState(false);
-    const [signaturePosition, setSignaturePosition] = useState<{ pageIndex: number, x: number, y: number } | null>(null);
-
+    // ------------------------------------------------------------- plumbing
     useEffect(() => {
-        // Listen for events from Main/Python
-        if (!window.ipcRenderer) {
-            console.error("IPC Renderer not found!");
+        if (!window.api) {
+            setError('No se pudo conectar con la aplicación.');
             return;
         }
 
-        window.ipcRenderer.onConversionEvent((data) => {
-            if (data.event === 'preview-ready') {
-                setPreviews(data.data.previews);
-                setIsPreviewLoading(false);
-                return;
-            }
+        window.api.sessionState().then(setSession);
+        window.api.onSessionChanged(setSession);
 
-            setFiles(prev => prev.map(f => {
-                if (f.path === data.filePath) {
-                    // Map event to state
-                    if (data.event === 'progress') {
-                        return {
-                            ...f,
-                            status: 'processing',
-                            progress: data.data.percentage,
-                            message: data.data.message
-                        };
+        window.api.onEngineEvent((event: EngineEvent) => {
+            switch (event.event) {
+                case 'progress':
+                    setProgress(event.data);
+                    break;
+
+                case 'doc-ready': {
+                    let next: DocInfo = event.data;
+                    if (next.partial) {
+                        // Sólo trae la miniatura de la página que cambió: las
+                        // demás se conservan de la versión de la que sale. Si
+                        // ya no son esas —no debería pasar—, se piden todas.
+                        const prev = infoRef.current;
+                        if (prev && prev.path === next.base && prev.pageCount === next.pageCount) {
+                            next = {
+                                ...next,
+                                pages: next.pages.map((p, i) => (p.thumb ? p
+                                    : { ...p, thumb: prev.pages[i]?.thumb ?? null })),
+                            };
+                        } else {
+                            window.api.doc({ op: 'info' });
+                        }
                     }
-                    if (data.event === 'complete') {
-                        return {
-                            ...f,
-                            status: 'completed',
-                            progress: 100,
-                            message: 'Listo',
-                            outputPath: data.data.path
-                        };
-                    }
-                    if (data.event === 'error') {
-                        return {
-                            ...f,
-                            status: 'error',
-                            message: data.data.message
-                        };
-                    }
+                    showInfo(next);
+                    setProgress(null);
+                    // Estampar no emite 'complete': acaba refrescando el
+                    // documento, así que el aviso llega por aquí.
+                    if (event.op === 'stamp') setStamped((n) => n + 1);
+                    // La página que lo enseña hecho llegó justo antes que esto.
+                    if (event.op === 'erase') setPendingErase((list) => list.slice(1));
+                    break;
                 }
-                return f;
-            }));
+
+                case 'editor-ready':
+                    setEditor(event.data);
+                    setProgress(null);
+                    break;
+
+                case 'page-preview':
+                    setPreview(event.data);
+                    // Borrar sigue trabajando después de mandar la página.
+                    if (event.op !== 'erase') setProgress(null);
+                    break;
+
+                case 'complete':
+                    setProgress(null);
+                    if (event.op === 'save-as' || event.op === 'export-images'
+                        || event.op === 'export-scanned') {
+                        setLastOutput(event.data.path);
+                    }
+                    if (event.op === 'export-scanned') setScannedOutput(event.data.path);
+                    if (Array.isArray(event.data?.warnings) && event.data.warnings.length) {
+                        setWarnings(event.data.warnings);
+                    }
+                    break;
+
+                case 'error':
+                    setProgress(null);
+                    setError(event.data?.message ?? 'Error desconocido');
+                    // Lo que se pintó a la espera no llegó a borrarse.
+                    if (event.op === 'erase') setPendingErase([]);
+                    break;
+            }
         });
 
-        return () => {
-            window.ipcRenderer.removeConversionListener();
-        };
+        return () => window.api.removeListeners();
     }, []);
 
-    const handleFilesDropped = (droppedFiles: File[]) => {
-        const docs = mode === 'signer'
-            ? droppedFiles.filter(f => f.name.toLowerCase().endsWith('.pdf') || f.name.toLowerCase().endsWith('.docx'))
-            : droppedFiles;
+    // A new version of the document: refresh the page list if nobody did
+    useEffect(() => {
+        if (session.path && session.path !== infoPathRef.current && !session.busy) {
+            window.api.doc({ op: 'info' });
+        }
+    }, [session.path, session.busy]);
 
-        const newItems: FileItem[] = docs.map(f => ({
-            id: Math.random().toString(36).substring(7),
-            path: (f as any).path,
-            name: f.name,
-            status: 'pending',
-            progress: 0
-        }));
+    // Keep the page selection inside the document
+    useEffect(() => {
+        if (info && pageIndex >= info.pageCount) {
+            setPageIndex(Math.max(0, info.pageCount - 1));
+        }
+    }, [info, pageIndex]);
 
-        if (mode === 'signer' && newItems.length > 0) {
-            // Only handle one preview for simplicity in signer mode
-            setFiles([newItems[0]]);
-            setPreviews([]);
-            setIsPreviewLoading(true);
-            setSignaturePosition(null);
-            if (window.ipcRenderer) {
-                window.ipcRenderer.previewFile(newItems[0].path);
-            }
-        } else {
-            setFiles(prev => [...prev, ...newItems]);
+    // Each tool asks the engine for what it needs to draw
+    useEffect(() => {
+        if (!session.open || !session.path) return;
+        if (tool === 'edit') {
+            setEditor(null);
+            window.api.edit({ op: 'scan', pages: [pageIndex], previewWidth: 1200 });
+        } else if (tool === 'sign') {
+            setPreview(null);
+            window.api.doc({ op: 'page-preview', index: pageIndex, width: 1400 });
+        } else if (tool === 'erase') {
+            // Borrar devuelve él mismo la página ya borrada: si la que hay es
+            // de esta página y de esta versión, no se vuelve a pedir. Tampoco
+            // se quita la anterior mientras llega la nueva: se sigue viendo la
+            // página, no un velo.
+            const current = previewRef.current;
+            if (current && current.index === pageIndex && current.path === session.path) return;
+            window.api.doc({ op: 'page-preview', index: pageIndex, width: ERASE_PREVIEW });
+        }
+    }, [tool, pageIndex, session.path, session.open]);
+
+    // -------------------------------------------------------------- actions
+    const openDocument = (paths: string[], name: string) => {
+        setError(null);
+        setWarnings([]);
+        setLastOutput(null);
+        showInfo(null);
+        setPageIndex(0);
+        setTool('pages');
+        window.api.doc({ op: 'load', sources: paths }, name);
+    };
+
+    const addFiles = async () => {
+        const paths = await window.api.selectFiles();
+        if (paths.length) window.api.doc({ op: 'append', sources: paths });
+    };
+
+    const erase = (page: number, rects: EraseBox[]) => {
+        eraseSeq.current += 1;
+        setPendingErase((list) => [...list, { id: eraseSeq.current, page, rects }]);
+        window.api.doc({ op: 'erase', page, rects, previewWidth: ERASE_PREVIEW });
+    };
+
+    const closeDocument = async () => {
+        // Cerrar borra la sesión entera: las firmas estampadas que no se hayan
+        // guardado no están en ningún sitio.
+        if (!(await window.api.confirmDiscard())) return;
+        const state = await window.api.closeSession();
+        setSession(state);
+        showInfo(null);
+        setEditor(null);
+        setPreview(null);
+        setPendingErase([]);
+        setWarnings([]);
+        setError(null);
+    };
+
+    const step = async (direction: number) => {
+        const state = direction < 0 ? await window.api.undo() : await window.api.redo();
+        setSession(state);
+    };
+
+    // Ctrl+Z deshace el último cambio del documento, y Ctrl+Y (o Ctrl+Mayús+Z)
+    // lo rehace. Escribiendo dentro de un texto NO: ahí Ctrl+Z tiene que
+    // deshacer lo tecleado, y de eso ya se encarga el propio navegador.
+    useEffect(() => {
+        const onKey = (event: KeyboardEvent) => {
+            if (!event.ctrlKey && !event.metaKey) return;
+            const key = event.key.toLowerCase();
+            if (key !== 'z' && key !== 'y') return;
+
+            const focused = document.activeElement as HTMLElement | null;
+            if (focused && (focused.isContentEditable
+                || focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA')) return;
+
+            event.preventDefault();
+            if (session.busy) return;
+            const forward = key === 'y' || event.shiftKey;
+            if (forward ? session.canRedo : session.canUndo) step(forward ? 1 : -1);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [session.canUndo, session.canRedo, session.busy]);
+
+    const save = async () => {
+        const target = await window.api.selectSaveFile(`${session.name || 'documento'}.pdf`);
+        if (target) window.api.doc({ op: 'save-as', output: target });
+    };
+
+    /**
+     * Una copia por la que ha pasado el escáner. NO toca el documento de
+     * trabajo — a diferencia de «Aspecto escaneado», que lo rasteriza para el
+     * resto de la sesión y deja el texto sin poder editar.
+     */
+    const exportScanned = async () => {
+        const target = await window.api.selectSaveFile(
+            `${session.name || 'documento'}_escaneado.pdf`);
+        if (target) window.api.doc({ op: 'export-scanned', output: target, dpi: 200 });
+    };
+
+    const exportImages = async (dpi: number, format: 'jpg' | 'png') => {
+        const folder = await window.api.selectFolder();
+        if (folder) {
+            window.api.doc({
+                op: 'export-images', folder, dpi, format,
+                name: session.name || 'documento',
+            });
         }
     };
 
-    const removeFile = (id: string) => {
-        setFiles(prev => prev.filter(f => f.id !== id));
-    };
-
-    const resetAll = () => {
-        setFiles([]);
-        setOutputDir(null);
-        setIsConverting(false);
-        setSignatureFile(null);
-        setDniFront(null);
-        setDniBack(null);
-        setPreviews([]);
-        setSignaturePosition(null);
-    };
-
-    const startConversion = async () => {
-        if (files.length === 0) return;
-        if (mode === 'signer' && !signatureFile) return;
-
-        if (!outputDir) {
-            const folder = await window.ipcRenderer.selectFolder();
-            if (!folder) return;
-            setOutputDir(folder);
-            setIsConverting(true);
-            processFiles(folder);
-        } else {
-            setIsConverting(true);
-            processFiles(outputDir);
-        }
-    };
-
-    const processFiles = (folder: string) => {
-        files.forEach(f => {
-            if (f.status === 'pending') {
-                if (mode === 'signer' && signatureFile) {
-                    // Start signature process
-                    window.ipcRenderer.signFile(
-                        f.path,
-                        (signatureFile as any).path,
-                        folder,
-                        dniFront ? (dniFront as any).path : null,
-                        dniBack ? (dniBack as any).path : null,
-                        signaturePosition ? { x: signaturePosition.x, y: signaturePosition.y } : undefined
-                    );
-                } else {
-                    window.ipcRenderer.convertFile(f.path, folder);
-                }
-            }
-        });
-    };
-
-    const pendingCount = files.filter(f => f.status === 'pending').length;
-    const canConvert = pendingCount > 0 && (mode === 'scanner' || (mode === 'signer' && !!signatureFile));
-
-    const handleSignatureSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-        if (e.target.files && e.target.files[0]) {
-            setSignatureFile(e.target.files[0]);
-        }
-    };
-
-    // Drag state
-    const [dragTarget, setDragTarget] = useState<string | null>(null);
-
-    const handleDragOver = (e: React.DragEvent, target: string) => {
-        e.preventDefault();
-        setDragTarget(target);
-    };
-
-    const handleDragLeave = (e: React.DragEvent) => {
-        e.preventDefault();
-        setDragTarget(null);
-    };
-
-    const handleDrop = (e: React.DragEvent, target: string) => {
-        e.preventDefault();
-        setDragTarget(null);
-        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-            const file = e.dataTransfer.files[0];
-            if (target === 'signature') setSignatureFile(file);
-            if (target === 'dni-front') setDniFront(file);
-            if (target === 'dni-back') setDniBack(file);
-        }
-    };
-
-    return (
-        <div className="min-h-screen p-8 bg-slate-50 font-sans selection:bg-blue-100 transition-colors duration-500">
-            <div className="max-w-3xl mx-auto">
-                <header className="mb-10 text-center">
-                    <div className={clsx(
-                        "inline-block p-3 rounded-2xl shadow-lg mb-4 transition-colors duration-500",
-                        mode === 'scanner' ? "bg-blue-600 shadow-blue-200" : "bg-indigo-600 shadow-indigo-200"
-                    )}>
-                        <FolderOpen className="w-8 h-8 text-white" />
-                    </div>
-                    <h1 className="text-4xl font-bold text-slate-800 mb-2 tracking-tight">Scanner App</h1>
-                    <p className="text-slate-500 text-lg">Tu digitalizador de documentos seguro y offline</p>
+    // --------------------------------------------------------------- render
+    if (!session.open) {
+        return (
+            <div className="min-h-screen bg-slate-50 p-8">
+                <header className="text-center mb-10">
+                    <img src={appLogo} alt="" className="w-20 h-20 mx-auto mb-4 drop-shadow-2xl" />
+                    <h1 className="text-4xl font-bold text-slate-800 tracking-tight">ScannerApp</h1>
+                    <p className="text-slate-500 text-lg">
+                        Une, edita, firma y exporta tus documentos sin salir de la app
+                    </p>
                 </header>
 
-                {/* Tabs */}
-                <div className="flex justify-center mb-8 bg-white p-1 rounded-2xl shadow-sm inline-flex mx-auto w-full max-w-sm ring-1 ring-slate-100">
-                    <button
-                        onClick={() => { setMode('scanner'); resetAll(); }}
-                        className={clsx(
-                            "flex-1 py-2 rounded-xl text-sm font-semibold transition-all duration-300 flex items-center justify-center gap-2",
-                            mode === 'scanner'
-                                ? "bg-blue-50 text-blue-600 shadow-sm ring-1 ring-blue-100"
-                                : "text-slate-400 hover:text-slate-600 hover:bg-slate-50"
+                {error && <Banner message={error} onClose={() => setError(null)} />}
+                {progress && <ProgressBar progress={progress} />}
+
+                <StartScreen busy={busy} onOpen={openDocument} />
+            </div>
+        );
+    }
+
+    const pages = info?.pages ?? [];
+    // Sólo la de la página que se mira: una que llega tarde de otra página no
+    // puede colarse en pantalla.
+    const pagePreview = preview && preview.index === pageIndex ? preview : null;
+
+    return (
+        // Alto de la ventana, no más: así se desplaza sólo el área de trabajo
+        // y lo que va «pegado» arriba dentro de ella —la barra del editor— se
+        // queda a la vista. Con la ventana entera desplazándose, la barra se
+        // iba con la página y para cambiar la letra de un texto de abajo había
+        // que subir a buscarla, perdiendo de vista lo que se editaba.
+        <div className="h-screen bg-slate-50 flex flex-col">
+            {/* document bar */}
+            <header className="bg-white border-b border-slate-200 px-5 py-3 flex items-center gap-3 flex-wrap sticky top-0 z-30">
+                <img src={appLogo} alt="" className="w-8 h-8" />
+                <div className="min-w-0">
+                    <p className="font-bold text-slate-800 text-sm truncate max-w-[240px]" title={session.name ?? ''}>
+                        {session.name}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                        {info ? `${info.pageCount} página${info.pageCount === 1 ? '' : 's'}` : 'cargando...'}
+                        {session.total > 1 && ` · cambio ${session.version} de ${session.total}`}
+                        {info && !info.hasText && ' · sin texto editable'}
+                        {session.dirty && (
+                            <span className="text-amber-600 font-semibold"> · sin guardar</span>
                         )}
+                    </p>
+                </div>
+
+                <div className="flex items-center gap-1 ml-2">
+                    <button
+                        onClick={() => step(-1)}
+                        disabled={!session.canUndo || busy}
+                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent"
+                        title="Deshacer (Ctrl+Z)"
                     >
-                        <LayoutTemplate className="w-4 h-4" />
-                        Escáner Normal
+                        <Undo2 className="w-4 h-4" />
                     </button>
                     <button
-                        onClick={() => { setMode('signer'); resetAll(); }}
-                        className={clsx(
-                            "flex-1 py-2 rounded-xl text-sm font-semibold transition-all duration-300 flex items-center justify-center gap-2",
-                            mode === 'signer'
-                                ? "bg-indigo-50 text-indigo-600 shadow-sm ring-1 ring-indigo-100"
-                                : "text-slate-400 hover:text-slate-600 hover:bg-slate-50"
-                        )}
+                        onClick={() => step(1)}
+                        disabled={!session.canRedo || busy}
+                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent"
+                        title="Rehacer (Ctrl+Y)"
                     >
-                        <PenTool className="w-4 h-4" />
-                        Generar Anexo
+                        <Redo2 className="w-4 h-4" />
                     </button>
                 </div>
 
-                <div className="bg-white rounded-3xl shadow-xl shadow-slate-200/50 p-8 mb-8 ring-1 ring-slate-100 transition-all duration-300">
-                    <div className="mb-6">
-                        <h2 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-4">
-                            {mode === 'signer' ? '1. Documento para firmar' : 'Documentos'}
-                        </h2>
-                        <DropZone onFilesDropped={handleFilesDropped} />
-                    </div>
+                <div className="flex-1" />
 
-                    {mode === 'signer' && isPreviewLoading && (
-                        <div className="mb-6 h-[400px] border-2 border-dashed border-slate-200 rounded-3xl flex flex-col items-center justify-center gap-4 text-slate-400 bg-slate-50/50">
-                            <Loader2 className="w-10 h-10 animate-spin opacity-20" />
-                            <p className="text-sm font-medium">Generando vista previa...</p>
-                        </div>
-                    )}
+                <button
+                    onClick={addFiles}
+                    disabled={busy}
+                    className="flex items-center gap-1.5 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-full transition-colors disabled:opacity-40"
+                >
+                    <Plus className="w-3.5 h-3.5" /> Añadir archivos
+                </button>
+                <button
+                    onClick={save}
+                    disabled={busy}
+                    className="flex items-center gap-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 px-4 py-2 rounded-full transition-colors disabled:opacity-40"
+                >
+                    <Save className="w-3.5 h-3.5" /> Guardar
+                </button>
+                <button
+                    onClick={closeDocument}
+                    disabled={busy}
+                    className="p-2 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors disabled:opacity-40"
+                    title="Cerrar documento"
+                >
+                    <X className="w-4 h-4" />
+                </button>
+            </header>
 
-                    {mode === 'signer' && previews.length > 0 && (
-                        <div className="mb-6 animate-in zoom-in-95 duration-500">
-                            <PdfPreview
-                                previews={previews}
-                                currentPosition={signaturePosition}
-                                onPositionSelected={(pageIndex, coords) => setSignaturePosition({ pageIndex, ...coords })}
-                            />
-                        </div>
-                    )}
+            {progress && <ProgressBar progress={progress} />}
 
-                    {mode === 'signer' && (
-                        <>
-                            <div className="mb-6 animate-in fade-in slide-in-from-bottom-4">
-                                <h2 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-4">
-                                    2. Firma del Cedente (PNG)
-                                </h2>
-                                <div
-                                    onClick={() => signatureInputRef.current?.click()}
-                                    onDragOver={(e) => handleDragOver(e, 'signature')}
-                                    onDragLeave={handleDragLeave}
-                                    onDrop={(e) => handleDrop(e, 'signature')}
-                                    className={clsx(
-                                        "border-2 border-dashed rounded-2xl h-32 flex items-center justify-center cursor-pointer transition-all",
-                                        dragTarget === 'signature'
-                                            ? "border-indigo-500 bg-indigo-50 scale-[1.02]"
-                                            : (signatureFile
-                                                ? "border-emerald-400 bg-emerald-50"
-                                                : "border-slate-300 hover:border-indigo-400 hover:bg-slate-50")
-                                    )}
-                                >
-                                    <input
-                                        type="file"
-                                        accept=".png,.jpg,.jpeg"
-                                        className="hidden"
-                                        ref={signatureInputRef}
-                                        onChange={handleSignatureSelect}
-                                    />
-                                    {signatureFile ? (
-                                        <div className="text-center">
-                                            <Check className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                                            <p className="text-emerald-700 font-medium">{signatureFile.name}</p>
-                                        </div>
-                                    ) : (
-                                        <div className="text-center text-slate-400">
-                                            <PenTool className="w-8 h-8 mx-auto mb-2 opacity-50" />
-                                            <p>{dragTarget === 'signature' ? "Suelta aquí" : "Clic o arrastra para cargar firma"}</p>
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
-
-                            <div className="mb-6 animate-in fade-in slide-in-from-bottom-5">
-                                <h2 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-4">
-                                    3. DNI del Cedente (Fotos)
-                                </h2>
-                                <div className="grid grid-cols-2 gap-4">
-                                    {/* Front DNI */}
-                                    <div
-                                        onClick={() => dniFrontInputRef.current?.click()}
-                                        onDragOver={(e) => handleDragOver(e, 'dni-front')}
-                                        onDragLeave={handleDragLeave}
-                                        onDrop={(e) => handleDrop(e, 'dni-front')}
-                                        className={clsx(
-                                            "border-2 border-dashed rounded-2xl h-32 flex flex-col items-center justify-center cursor-pointer transition-all",
-                                            dragTarget === 'dni-front'
-                                                ? "border-indigo-500 bg-indigo-50 scale-[1.02]"
-                                                : (dniFront
-                                                    ? "border-emerald-400 bg-emerald-50"
-                                                    : "border-slate-300 hover:border-indigo-400 hover:bg-slate-50")
-                                        )}
-                                    >
-                                        <input
-                                            type="file"
-                                            accept=".png,.jpg,.jpeg"
-                                            className="hidden"
-                                            ref={dniFrontInputRef}
-                                            onChange={(e) => e.target.files && setDniFront(e.target.files[0])}
-                                        />
-                                        {dniFront ? (
-                                            <div className="text-center p-2">
-                                                <Check className="w-6 h-6 text-emerald-500 mx-auto mb-1" />
-                                                <p className="text-emerald-700 font-medium text-xs truncate max-w-[120px]">{dniFront.name}</p>
-                                            </div>
-                                        ) : (
-                                            <div className="text-center text-slate-400">
-                                                <p className="font-bold text-xs mb-1">ANVERSO</p>
-                                                <p className="text-xs">{dragTarget === 'dni-front' ? "Suelta aquí" : "Clic o arrastra"}</p>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* Back DNI */}
-                                    <div
-                                        onClick={() => dniBackInputRef.current?.click()}
-                                        onDragOver={(e) => handleDragOver(e, 'dni-back')}
-                                        onDragLeave={handleDragLeave}
-                                        onDrop={(e) => handleDrop(e, 'dni-back')}
-                                        className={clsx(
-                                            "border-2 border-dashed rounded-2xl h-32 flex flex-col items-center justify-center cursor-pointer transition-all",
-                                            dragTarget === 'dni-back'
-                                                ? "border-indigo-500 bg-indigo-50 scale-[1.02]"
-                                                : (dniBack
-                                                    ? "border-emerald-400 bg-emerald-50"
-                                                    : "border-slate-300 hover:border-indigo-400 hover:bg-slate-50")
-                                        )}
-                                    >
-                                        <input
-                                            type="file"
-                                            accept=".png,.jpg,.jpeg"
-                                            className="hidden"
-                                            ref={dniBackInputRef}
-                                            onChange={(e) => e.target.files && setDniBack(e.target.files[0])}
-                                        />
-                                        {dniBack ? (
-                                            <div className="text-center p-2">
-                                                <Check className="w-6 h-6 text-emerald-500 mx-auto mb-1" />
-                                                <p className="text-emerald-700 font-medium text-xs truncate max-w-[120px]">{dniBack.name}</p>
-                                            </div>
-                                        ) : (
-                                            <div className="text-center text-slate-400">
-                                                <p className="font-bold text-xs mb-1">REVERSO</p>
-                                                <p className="text-xs">{dragTarget === 'dni-back' ? "Suelta aquí" : "Clic o arrastra"}</p>
-                                            </div>
-                                        )}
-                                    </div>
-                                </div>
-                                <p className="text-xs text-slate-400 mt-2 text-center">
-                                    Se recortará y añadirá automáticamente al Anexo de Cesión.
-                                </p>
-                            </div>
-                        </>
-                    )}
-                </div>
-
-                {
-                    files.length > 0 && (
-                        <div className="mb-12 animate-in fade-in slide-in-from-bottom-4 duration-500">
-                            <div className="flex items-center justify-between mb-4 px-2">
-                                <h2 className="text-sm font-bold text-slate-400 uppercase tracking-widest">
-                                    {mode === 'signer' ? 'Documento a Firmar' : `Cola (${files.length})`}
-                                </h2>
-                                <button onClick={resetAll} className="text-xs font-semibold text-red-400 hover:text-red-600 hover:underline">
-                                    Limpiar Todo
-                                </button>
-                            </div>
-
-                            <div className="space-y-3">
-                                {files.map((file) => (
-                                    <FileRow key={file.id} item={file} onRemove={removeFile} />
-                                ))}
-                            </div>
-
-                            <div className="flex justify-center pt-8 gap-4">
-                                <button
-                                    onClick={startConversion}
-                                    disabled={!canConvert}
-                                    className={clsx(
-                                        "flex items-center space-x-3 px-10 py-4 rounded-2xl font-bold text-lg transition-all shadow-xl",
-                                        canConvert
-                                            ? (mode === 'signer' ? "bg-indigo-600 hover:bg-indigo-500 shadow-indigo-300/50" : "bg-blue-600 hover:bg-blue-500 shadow-blue-300/50") + " text-white hover:scale-105 active:scale-95"
-                                            : "bg-slate-100 text-slate-400 cursor-not-allowed shadow-none"
-                                    )}
-                                >
-                                    <Play className={clsx("w-6 h-6", canConvert && "fill-current")} />
-                                    <span>{mode === 'signer' ? "Firmar y Generar" : "Iniciar Conversión"}</span>
-                                </button>
-                            </div>
-
-                            {outputDir && (
-                                <div className="mt-8 text-center">
-                                    <span className="inline-flex items-center text-xs text-emerald-600 bg-emerald-50 px-3 py-1 rounded-full border border-emerald-100">
-                                        <Check className="w-3 h-3 mr-1" />
-                                        Guardando en: {outputDir}
-                                    </span>
-                                </div>
+            <div className="flex-1 flex min-h-0">
+                {/* tool rail */}
+                <nav className="w-24 bg-white border-r border-slate-200 py-4 flex flex-col gap-1 px-2 shrink-0">
+                    {TOOLS.map(item => (
+                        <button
+                            key={item.id}
+                            onClick={() => setTool(item.id)}
+                            className={clsx(
+                                "py-3 rounded-xl text-[11px] font-semibold transition-all flex flex-col items-center gap-1.5",
+                                tool === item.id
+                                    ? `${item.accent} ring-1 shadow-sm`
+                                    : "text-slate-400 hover:text-slate-600 hover:bg-slate-50"
                             )}
+                        >
+                            {item.icon}
+                            {item.label}
+                        </button>
+                    ))}
+                </nav>
+
+                <main className="flex-1 p-6 overflow-auto">
+                    {error && <Banner message={error} onClose={() => setError(null)} />}
+
+                    {warnings.length > 0 && (
+                        <div className="mb-4 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 max-w-3xl">
+                            <div className="flex items-center justify-between mb-1">
+                                <p className="font-semibold">Avisos al aplicar los cambios</p>
+                                <button onClick={() => setWarnings([])} className="text-amber-600 hover:text-amber-800">
+                                    <X className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                            <ul className="list-disc list-inside space-y-0.5">
+                                {warnings.map((w, i) => <li key={i}>{w}</li>)}
+                            </ul>
                         </div>
-                    )
-                }
-            </div >
-        </div >
+                    )}
+
+                    {!info ? (
+                        <div className="h-96 flex flex-col items-center justify-center text-slate-400 gap-3">
+                            <Loader2 className="w-10 h-10 animate-spin opacity-40" />
+                            <p className="text-sm">Preparando el documento...</p>
+                        </div>
+                    ) : tool === 'pages' ? (
+                        <PagesTool
+                            pages={pages}
+                            busy={busy}
+                            onApply={(plan) => window.api.doc({ op: 'pages', pages: plan })}
+                            onAddFiles={addFiles}
+                        />
+                    ) : tool === 'edit' ? (
+                        <EditTool
+                            page={editor?.pages?.[0] ?? null}
+                            fonts={editor?.fonts ?? []}
+                            pageCount={info.pageCount}
+                            pageIndex={pageIndex}
+                            loading={!editor}
+                            busy={busy}
+                            onPageChange={setPageIndex}
+                            onApply={(ops) => {
+                                setWarnings([]);
+                                window.api.edit({ op: 'apply', ops });
+                            }}
+                            onSave={save}
+                            onScan={exportScanned}
+                            lastOutput={lastOutput}
+                            onOpenOutput={(path) => window.api.showInFolder(path)}
+                        />
+                    ) : tool === 'erase' ? (
+                        <EraseTool
+                            pages={pages}
+                            pageIndex={pageIndex}
+                            preview={pagePreview}
+                            stale={!!pagePreview && pagePreview.path !== session.path}
+                            pending={pendingErase}
+                            busy={busy}
+                            lastOutput={lastOutput}
+                            onPageChange={setPageIndex}
+                            onErase={erase}
+                            onScan={exportScanned}
+                            onSave={save}
+                            onOpenOutput={(path) => window.api.showInFolder(path)}
+                        />
+                    ) : tool === 'sign' ? (
+                        <SignTool
+                            pages={pages}
+                            pageIndex={pageIndex}
+                            preview={pagePreview?.image ?? null}
+                            loading={!pagePreview}
+                            busy={busy}
+                            onPageChange={setPageIndex}
+                            stamped={stamped}
+                            lastOutput={scannedOutput}
+                            onStamp={(stamp) => window.api.doc({ op: 'stamp', stamps: [stamp] })}
+                            onDni={(front, back) => window.api.doc({ op: 'dni', front, back })}
+                            onScan={exportScanned}
+                            onOpenOutput={(path) => window.api.showInFolder(path)}
+                        />
+                    ) : (
+                        <ExportTool
+                            pageCount={info.pageCount}
+                            busy={busy}
+                            lastOutput={lastOutput}
+                            onSave={save}
+                            onExportImages={exportImages}
+                            onRasterize={(dpi) => window.api.doc({ op: 'rasterize', dpi })}
+                        />
+                    )}
+                </main>
+            </div>
+        </div>
     );
 }
+
+const ProgressBar: React.FC<{ progress: Progress }> = ({ progress }) => (
+    <div className="bg-white border-b border-slate-200 px-5 py-2">
+        <div className="flex items-center gap-3 max-w-3xl mx-auto">
+            <Loader2 className="w-4 h-4 text-blue-500 animate-spin shrink-0" />
+            <span className="text-xs text-slate-600 truncate flex-1">{progress.message}</span>
+            <div className="w-40 h-1.5 bg-slate-100 rounded-full overflow-hidden shrink-0">
+                <div
+                    className="h-full bg-blue-500 rounded-full transition-all duration-300"
+                    style={{ width: `${progress.percentage}%` }}
+                />
+            </div>
+        </div>
+    </div>
+);
+
+const Banner: React.FC<{ message: string; onClose: () => void }> = ({ message, onClose }) => (
+    <div className="mb-4 max-w-3xl mx-auto flex gap-3 bg-red-50 border border-red-200 text-red-800 rounded-2xl px-4 py-3">
+        <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+        <p className="text-xs flex-1 whitespace-pre-wrap break-words max-h-40 overflow-auto">{message}</p>
+        <button onClick={onClose} className="text-red-400 hover:text-red-600 shrink-0">
+            <X className="w-4 h-4" />
+        </button>
+    </div>
+);
 
 export default App;

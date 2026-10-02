@@ -1,158 +1,550 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron'
-import { join } from 'node:path'
-import { spawn } from 'node:child_process'
+import { app, BrowserWindow, ipcMain, dialog, shell, protocol } from 'electron'
+import * as signServer from './signServer'
+import { join, dirname, basename, resolve, extname } from 'node:path'
+import { spawn, ChildProcess } from 'node:child_process'
+import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 
 process.env.DIST = join(__dirname, '../build/renderer')
-process.env.VITE_PUBLIC = app.isPackaged ? process.env.DIST : join(process.env.DIST, '../../public')
+// En desarrollo los estáticos están en `public/`; empaquetados, Vite ya los ha
+// copiado DENTRO de `build/renderer`, y `public/` no viaja en el asar. Con la
+// ruta de desarrollo, el icono de la ventana no existía en la app instalada y
+// Windows caía al de Electron por defecto.
+process.env.VITE_PUBLIC = app.isPackaged
+    ? process.env.DIST
+    : join(process.env.DIST, '../../public')
 
 let win: BrowserWindow | null
-// 🚧 Use ['ENV_NAME'] avoid vite:define plugin - Vite@2.x
+/** El usuario ya ha dicho que sí al aviso de salir: no volver a preguntar. */
+let closing = false
 const VITE_DEV_SERVER_URL = process.env['VITE_DEV_SERVER_URL']
 
 function createWindow() {
+    if (process.platform === 'win32') {
+        app.setAppUserModelId('com.antigravity.scannerapp');
+    }
     win = new BrowserWindow({
-        icon: join(process.env.VITE_PUBLIC || '', 'electron-vite.svg'),
+        icon: join(process.env.VITE_PUBLIC || '', 'icon.ico'),
         webPreferences: {
             preload: join(__dirname, 'preload.js'),
         },
-        width: 800,
-        height: 600,
+        width: 1280,
+        height: 860,
+        minWidth: 960,
         title: "Scanner App",
         autoHideMenuBar: true
     })
 
-    // Open DevTools for debugging (uncomment to debug)
-    // win.webContents.openDevTools();
-
-    // Log the path we're trying to load
-    console.log('DIST path:', process.env.DIST);
-    console.log('Loading file:', join(process.env.DIST || '', 'index.html'));
-
-    // Test active push message to Renderer-process.
-    win.webContents.on('did-finish-load', () => {
-        win?.webContents.send('main-process-message', (new Date).toLocaleString())
-    })
-
-    // Handle load errors
-    win.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
+    win.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
         console.error('Failed to load:', errorCode, errorDescription);
     });
+
+    // Cerrar la ventana borra la sesión y con ella las firmas estampadas que no
+    // se hayan guardado. Deliberadamente NO se ofrece «guardar y salir»: eso
+    // obliga a encadenar el diálogo de guardado con una operación del motor que
+    // es asíncrona, y una app que no se deja cerrar es peor que la que avisa.
+    win.on('close', (event) => {
+        if (closing || !isDirty() || !win) return
+        event.preventDefault()
+        const choice = dialog.showMessageBoxSync(win, {
+            type: 'warning',
+            buttons: ['Cancelar', 'Salir sin guardar'],
+            defaultId: 0,
+            cancelId: 0,
+            title: 'Cambios sin guardar',
+            message: 'El documento tiene cambios sin guardar.',
+            detail: 'Se perderán las firmas y los cambios que hayas hecho. '
+                + 'Cancela y usa «Guardar» si quieres conservarlos.',
+        })
+        if (choice === 1) {
+            closing = true
+            win.close()
+        }
+    })
 
     if (VITE_DEV_SERVER_URL) {
         win.loadURL(VITE_DEV_SERVER_URL)
     } else {
-        // win.loadFile('dist/index.html')
         win.loadFile(join(process.env.DIST || '', 'index.html'))
     }
 }
 
 app.on('window-all-closed', () => {
+    closeSession()
     win = null
+    if (process.platform !== 'darwin') app.quit()
 })
 
-app.whenReady().then(createWindow)
+// ---------------------------------------------------------------------------
+// Fuentes del sistema para el editor
+//
+// Escribir sobre el PDF y VERLO igual en pantalla exige que el navegador dibuje
+// con el MISMO fichero que usará el motor. Chromium no da acceso a las fuentes
+// instaladas por su nombre de forma fiable (las de LOCALAPPDATA, las .ttc y las
+// familias con varios pesos fallan), así que se sirven por un esquema propio y
+// el renderer declara un @font-face real para cada cara.
 
-// IPC Handlers
+const FONT_DIRS = [
+    join(process.env.WINDIR || 'C:\\Windows', 'Fonts'),
+    join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Windows', 'Fonts'),
+].filter(Boolean).map((dir) => resolve(dir).toLowerCase())
 
-ipcMain.handle('select-folder', async () => {
-    if (!win) return null;
-    const result = await dialog.showOpenDialog(win, {
-        properties: ['openDirectory', 'createDirectory']
-    });
-    if (result.canceled) return null;
-    return result.filePaths[0];
-});
+const FONT_TYPES: Record<string, string> = {
+    '.ttf': 'font/ttf', '.otf': 'font/otf', '.ttc': 'font/collection',
+    '.woff': 'font/woff', '.woff2': 'font/woff2',
+}
 
-ipcMain.on('convert-file', (_, { filePath, outputDir }) => {
-    launchEngine(['process', filePath, outputDir]);
-});
+/** Sólo ficheros de fuente y sólo dentro de las carpetas de fuentes. */
+function allowedFont(target: string) {
+    const full = resolve(target)
+    const type = FONT_TYPES[extname(full).toLowerCase()]
+    if (!type) return null
+    const lower = full.toLowerCase()
+    return FONT_DIRS.some((dir) => lower.startsWith(dir + '\\')) ? { full, type } : null
+}
 
-ipcMain.on('sign-file', (_, { filePath, signaturePath, outputDir, dniFront, dniBack, coords }) => {
-    launchEngine(['sign', filePath, signaturePath, outputDir, dniFront, dniBack], coords);
-});
+protocol.registerSchemesAsPrivileged([{
+    scheme: 'sfont',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+}])
 
-ipcMain.on('preview-file', (_, { filePath }) => {
-    launchEngine(['preview', filePath]);
-});
+function serveFonts() {
+    protocol.handle('sfont', (request) => {
+        try {
+            // sfont://f/<base64url de la ruta>
+            const encoded = decodeURIComponent(new URL(request.url).pathname).replace(/^\//, '')
+            const font = allowedFont(Buffer.from(encoded, 'base64url').toString('utf-8'))
+            if (!font || !existsSync(font.full)) return new Response('', { status: 404 })
 
-function launchEngine(customArgs: string[], coords?: { x: number, y: number }) {
-    if (!win) return;
-
-    // Parse helper args to CLI args
-    // convert-file: [process, file, out] -> python app.py file out
-    // sign-file: [sign, file, sig, out, dniF, dniB] -> python app.py file out --signature sig ...
-    // preview-file: [preview, file] -> python app.py file . --command preview
-
-    let cliArgs: string[] = [];
-    const command = customArgs[0];
-    const filePath = customArgs[1];
-
-    if (command === 'process') {
-        cliArgs = [filePath, customArgs[2], '--command', 'process'];
-    } else if (command === 'sign') {
-        cliArgs = [filePath, customArgs[3], '--signature', customArgs[2], '--command', 'sign'];
-        if (customArgs[4]) cliArgs.push('--dni-front', customArgs[4]);
-        if (customArgs[5]) cliArgs.push('--dni-back', customArgs[5]);
-        if (coords) {
-            cliArgs.push('--x', coords.x.toString());
-            cliArgs.push('--y', coords.y.toString());
+            return new Response(readFileSync(font.full), {
+                status: 200,
+                headers: {
+                    'Content-Type': font.type,
+                    'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': 'public, max-age=31536000, immutable',
+                },
+            })
+        } catch {
+            return new Response('', { status: 404 })
         }
-    } else if (command === 'preview') {
-        cliArgs = [filePath, '.', '--command', 'preview'];
+    })
+}
+
+app.whenReady().then(() => {
+    serveFonts()
+    createWindow()
+})
+
+// ---------------------------------------------------------------------------
+// The working document
+//
+// One PDF lives for the whole session and every tool writes a new version of
+// it, so operations can be chained (merge -> pages -> text -> signature) and
+// undone one by one.
+// ---------------------------------------------------------------------------
+
+interface Session {
+    dir: string
+    versions: string[]
+    cursor: number
+    counter: number
+    name: string
+    /** Versión que se guardó por última vez; con otra distinta hay trabajo sin guardar. */
+    savedCursor: number
+}
+
+let session: Session | null = null
+let running: string | null = null
+/** El motor en marcha, para poder pararlo al cerrar el documento. */
+let child: ChildProcess | null = null
+/**
+ * Sube al abrir o cerrar documento. Un motor de la sesión anterior puede tardar
+ * segundos en morir: su callback llegaría cuando ya hay OTRO trabajo en marcha y
+ * le pisaría el `running`, arrancando dos motores a la vez.
+ */
+let generation = 0
+
+function closeSession() {
+    generation++
+    if (child) {
+        try { child.kill() } catch { /* ya estaba muerto */ }
+        child = null
     }
-
-    let executable: string;
-    let finalArgs: string[];
-
-    if (app.isPackaged) {
-        executable = join(process.resourcesPath, 'engine.exe');
-        finalArgs = cliArgs;
-    } else {
-        const rootDir = join(__dirname, '../');
-        const engineScript = join(rootDir, 'engine', 'app.py');
-        executable = 'python';
-        finalArgs = [engineScript, ...cliArgs];
+    if (session) {
+        try { rmSync(session.dir, { recursive: true, force: true }) } catch { /* best effort */ }
     }
+    // Las firmas dibujadas eran de ESTE documento.
+    if (imageDir) {
+        try { rmSync(imageDir, { recursive: true, force: true }) } catch { /* best effort */ }
+        imageDir = null
+    }
+    session = null
+    running = null
+    queue.length = 0
+}
 
-    console.log("Launching engine:", executable, finalArgs);
+function startSession(name: string) {
+    closeSession()
+    session = {
+        dir: mkdtempSync(join(tmpdir(), 'scannerapp-doc-')),
+        versions: [],
+        cursor: -1,
+        counter: 0,
+        name,
+        // La versión 0 es el documento tal y como se abrió: hasta que no se
+        // hace algo, no hay nada que perder.
+        savedCursor: 0,
+    }
+    return session
+}
 
-    const python = spawn(executable, finalArgs, {
-        windowsHide: true
-    });
+/**
+ * Hay trabajo hecho que no está en ningún fichero del usuario.
+ *
+ * Cuenta también lo que está EN VUELO: entre pulsar «Estampar» y el primer aviso
+ * del motor no existe todavía la versión con la firma, y cerrar ahí la borraba
+ * sin decir nada.
+ */
+function isDirty() {
+    if (!session) return false
+    const enVuelo = (running !== null && VERSION_OPS.has(running))
+        || queue.some((job) => VERSION_OPS.has(job.spec?.op))
+    return enVuelo || (session.cursor >= 0 && session.cursor !== session.savedCursor)
+}
 
-    let stderrData = '';
-    python.stderr.on('data', (data) => {
-        stderrData += data.toString();
-        console.error(`stderr: ${data}`);
-    });
+function currentPath(): string | null {
+    if (!session || session.cursor < 0) return null
+    return session.versions[session.cursor]
+}
 
-    python.stdout.on('data', (data) => {
-        const lines = data.toString().split('\n');
-        lines.forEach((line: string) => {
-            if (!line.trim()) return;
-            try {
-                const event = JSON.parse(line);
-                if (event.event) {
-                    // Add filePath so renderer knows which one updated
-                    event.filePath = filePath;
-                    win?.webContents.send('conversion-event', event);
-                }
-            } catch (e) {
-                console.log('Engine Stdout:', line);
+function nextVersionPath(): string {
+    if (!session) throw new Error('No hay documento abierto')
+    session.counter += 1
+    return join(session.dir, `v${session.counter}.pdf`)
+}
+
+function commitVersion(path: string) {
+    if (!session) return
+    // A new change after an undo drops the versions that were ahead
+    session.versions = session.versions.slice(0, session.cursor + 1)
+    session.versions.push(path)
+    session.cursor = session.versions.length - 1
+}
+
+function sessionState() {
+    return {
+        open: !!session && session.cursor >= 0,
+        name: session?.name ?? null,
+        path: currentPath(),
+        version: session ? session.cursor + 1 : 0,
+        total: session ? session.versions.length : 0,
+        canUndo: !!session && session.cursor > 0,
+        canRedo: !!session && session.cursor < session.versions.length - 1,
+        busy: running,
+        dirty: isDirty(),
+    }
+}
+
+function sendSession() {
+    win?.webContents.send('session-changed', sessionState())
+}
+
+ipcMain.handle('session-state', () => sessionState())
+
+ipcMain.handle('session-close', () => {
+    closeSession()
+    return sessionState()
+})
+
+/**
+ * Confirma tirar el trabajo sin guardar. Mismo diálogo nativo que al cerrar la
+ * ventana, para que la advertencia sea la misma se cierre por donde se cierre.
+ */
+ipcMain.handle('confirm-discard', () => {
+    if (!isDirty() || !win) return true
+    return dialog.showMessageBoxSync(win, {
+        type: 'warning',
+        buttons: ['Cancelar', 'Cerrar sin guardar'],
+        defaultId: 0,
+        cancelId: 0,
+        title: 'Cambios sin guardar',
+        message: 'El documento tiene cambios sin guardar.',
+        detail: 'Se perderán las firmas y los cambios que hayas hecho. '
+            + 'Cancela y usa «Guardar» si quieres conservarlos.',
+    }) === 1
+})
+
+ipcMain.handle('session-step', (_e, { direction }: { direction: number }) => {
+    // Con el motor trabajando NO se mueve el cursor: la versión que salga se
+    // encadenaría a la que el usuario acaba de deshacer, `commitVersion` cortaría
+    // la rama y el «deshacer» quedaría anulado en el contenido.
+    if (session && !running) {
+        const next = session.cursor + direction
+        if (next >= 0 && next < session.versions.length) session.cursor = next
+    }
+    return sessionState()
+})
+
+// --------------------------------------------------------------- operations
+
+const VERSION_OPS = new Set(['load', 'append', 'pages', 'stamp', 'dni', 'rasterize', 'apply', 'erase'])
+
+interface Job { command: 'doc' | 'edit', spec: any, name?: string }
+
+const queue: Job[] = []
+
+ipcMain.on('doc-op', (_e, job: Job) => {
+    queue.push(job)
+    pump()
+})
+
+function pump() {
+    if (running || queue.length === 0) return
+    const job = queue.shift()!
+    const op = job.spec?.op
+    const createsVersion = VERSION_OPS.has(op)
+
+    try {
+        if (op === 'load') {
+            startSession(job.name || 'Documento')
+        } else if (!session) {
+            throw new Error('No hay ningún documento abierto.')
+        }
+
+        // Resolved now, not when the job was queued: a job ahead of this one
+        // may have produced a newer version of the document.
+        const payload = { ...job.spec }
+        if (op !== 'load') {
+            const source = currentPath()
+            if (!source) throw new Error('No hay ningún documento abierto.')
+            payload.source = source
+        }
+
+        const outputFile = createsVersion ? nextVersionPath() : (payload.output ?? null)
+        // La versión que se está guardando es la de AHORA, no la que haya
+        // cuando termine: si no, deshacer durante el guardado sellaba como
+        // guardada una versión distinta de la que fue al fichero.
+        const savingCursor = session ? session.cursor : -1
+
+        runEngine(job.command, payload, outputFile, (code) => {
+            if (code === 0 && createsVersion && outputFile && existsSync(outputFile)) {
+                commitVersion(outputFile)
             }
-        });
-    });
+            // Guardado: a partir de aquí esta versión ya está en un fichero del
+            // usuario. `export-scanned` NO cuenta — es una copia aplanada, el
+            // documento editable sigue sin guardar.
+            if (code === 0 && op === 'save-as' && session) {
+                session.savedCursor = savingCursor
+            }
+            running = null
+            child = null
+            sendSession()
+            pump()
+        })
+    } catch (err: any) {
+        running = null
+        child = null
+        win?.webContents.send('engine-event', {
+            op, event: 'error', data: { message: err?.message ?? String(err) }
+        })
+        sendSession()
+        pump()
+    }
+}
+
+function runEngine(command: 'doc' | 'edit', spec: any, outputFile: string | null,
+    onDone: (code: number) => void) {
+
+    // Sin ventana no hay a quién contestar, pero el trabajo ya salió de la cola:
+    // hay que cerrarlo o la cola se queda atascada para siempre.
+    if (!win) { onDone(-1); return }
+
+    const specDir = mkdtempSync(join(tmpdir(), 'scannerapp-spec-'))
+    const specPath = join(specDir, 'spec.json')
+    writeFileSync(specPath, JSON.stringify(spec), 'utf-8')
+
+    // app.py wants an existing input path and an existing output folder
+    const folder = spec.folder ?? (outputFile ? dirname(outputFile) : specDir)
+    const args = [specPath, folder, '--command', command, '--spec-file', specPath]
+    if (outputFile) args.push('--output-file', outputFile)
+
+    running = spec.op
+    const gen = generation
+    launchEngine(args, spec.op, (code) => {
+        try { rmSync(specDir, { recursive: true, force: true }) } catch { /* best effort */ }
+        // Motor de una sesión ya cerrada: no puede tocar el estado de la nueva.
+        if (gen !== generation) return
+        onDone(code)
+    })
+    // Que el renderer sepa YA que hay algo en marcha. Sin esto, `session.busy`
+    // sólo llegaba al terminar, y durante operaciones que no emiten progreso
+    // (guardar, vista previa) los botones seguían vivos: doble clic en
+    // «Estampar» encolaba dos, y cerrar podía llevarse trabajo en vuelo.
+    sendSession()
+}
+
+function enginePath() {
+    return app.isPackaged
+        ? join(process.resourcesPath, 'engine', 'app.py')
+        : join(__dirname, '../', 'engine', 'app.py')
+}
+
+function launchEngine(cliArgs: string[], op: string, onClose: (code: number) => void) {
+    const finalArgs = [enginePath(), ...cliArgs]
+    console.log('Launching engine:', op, finalArgs)
+
+    const python = spawn('python', finalArgs, { windowsHide: true })
+    child = python
+
+    // `error` y `close` pueden llegar los DOS (Node emite ambos si el proceso no
+    // se pudo lanzar). Sin este cerrojo, el segundo mensaje pisaba al primero
+    // —«terminó con el código null» en vez de «comprueba que Python está en el
+    // PATH»— y `pump()` corría dos veces, arrancando dos motores a la vez.
+    let done = false
+    const finish = (code: number) => {
+        if (done) return
+        done = true
+        onClose(code)
+    }
+
+    let stderrData = ''
+    python.stderr.on('data', (data) => {
+        stderrData += data.toString()
+        console.error(`stderr: ${data}`)
+    })
+
+    let buffer = ''
+    python.stdout.on('data', (data) => {
+        buffer += data.toString()
+        const lines = buffer.split('\n')
+        // The last piece may be an incomplete JSON line: keep it for next time
+        buffer = lines.pop() ?? ''
+        lines.forEach((line) => {
+            if (!line.trim()) return
+            try {
+                const event = JSON.parse(line)
+                if (event.event) {
+                    event.op = op
+                    win?.webContents.send('engine-event', event)
+                }
+            } catch {
+                console.log('Engine stdout:', line)
+            }
+        })
+    })
+
+    python.on('error', (err) => {
+        win?.webContents.send('engine-event', {
+            op, event: 'error',
+            data: {
+                message: `No se pudo iniciar Python: ${err.message}. ` +
+                    `Comprueba que Python está instalado y en el PATH.`
+            }
+        })
+        finish(-1)
+    })
 
     python.on('close', (code) => {
-        if (code !== 0) {
-            const finalMsg = stderrData || `Process exited with code ${code}`;
-            win?.webContents.send('conversion-event', {
-                filePath,
-                event: 'error',
-                data: { message: finalMsg }
-            });
-        } else {
-            if (stderrData) console.warn("Stderr with code 0:", stderrData);
+        // Si ya se avisó del fallo de arranque, no se pisa con uno genérico.
+        if (code !== 0 && !done) {
+            win?.webContents.send('engine-event', {
+                op, event: 'error',
+                data: { message: stderrData || `El motor terminó con el código ${code}` }
+            })
+        } else if (stderrData) {
+            console.warn('Stderr with code 0:', stderrData)
         }
-    });
+        finish(code ?? -1)
+    })
 }
+
+// ------------------------------------------------------------------ dialogs
+
+ipcMain.handle('select-folder', async () => {
+    if (!win) return null
+    const result = await dialog.showOpenDialog(win, {
+        properties: ['openDirectory', 'createDirectory']
+    })
+    return result.canceled ? null : result.filePaths[0]
+})
+
+ipcMain.handle('select-save-file', async (_e, { defaultName }: { defaultName: string }) => {
+    if (!win) return null
+    const result = await dialog.showSaveDialog(win, {
+        defaultPath: defaultName,
+        filters: [{ name: 'PDF', extensions: ['pdf'] }]
+    })
+    return result.canceled ? null : (result.filePath ?? null)
+})
+
+ipcMain.handle('select-files', async (_e, { images }: { images?: boolean } = {}) => {
+    if (!win) return []
+    const filters = images
+        ? [{ name: 'Imágenes', extensions: ['png', 'jpg', 'jpeg'] }]
+        : [{ name: 'Documentos', extensions: ['pdf', 'docx', 'jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff'] }]
+    const result = await dialog.showOpenDialog(win, {
+        properties: ['openFile', 'multiSelections'],
+        filters,
+    })
+    return result.canceled ? [] : result.filePaths
+})
+
+ipcMain.handle('open-path', async (_e, { targetPath }: { targetPath: string }) => {
+    if (!targetPath) return false
+    const err = await shell.openPath(targetPath)
+    return !err
+})
+
+ipcMain.handle('show-in-folder', async (_e, { targetPath }: { targetPath: string }) => {
+    if (!targetPath) return false
+    shell.showItemInFolder(targetPath)
+    return true
+})
+
+ipcMain.handle('base-name', (_e, { path }: { path: string }) => basename(path))
+
+// ------------------------------------------------------- firmar desde el móvil
+
+signServer.onFirma((dataUrl, instrumento) => {
+    win?.webContents.send('phone-signature', { dataUrl, instrumento })
+})
+
+ipcMain.handle('phone-sign-start', async () => {
+    // La página del móvil es el propio renderer ya compilado. En desarrollo hay
+    // que haber pasado `vite build` al menos una vez.
+    return signServer.abrir(process.env.DIST || '')
+})
+
+ipcMain.handle('phone-sign-stop', () => {
+    signServer.cerrar()
+    return true
+})
+
+app.on('will-quit', () => signServer.cerrar())
+
+// --------------------------------------------------------------- imágenes
+//
+// El motor estampa desde un fichero, así que una firma dibujada en pantalla
+// necesita una copia en disco. Vive en el temporal y se borra al cerrar.
+
+let imageDir: string | null = null
+
+ipcMain.handle('save-temp-image', (_e, { dataUrl, name }: { dataUrl: string; name?: string }) => {
+    const match = /^data:image\/(png|jpe?g|webp|bmp);base64,([\s\S]+)$/i.exec(dataUrl ?? '')
+    if (!match) throw new Error('La imagen de la firma no es válida.')
+    if (!imageDir) imageDir = mkdtempSync(join(tmpdir(), 'scannerapp-img-'))
+    // La extensión real, no siempre .png: el motor abre por contenido, pero un
+    // JPEG llamado .png despista a cualquiera que mire el temporal.
+    const ext = match[1].toLowerCase().replace('jpeg', 'jpg')
+    const safe = (name || 'imagen').replace(/[^\w-]+/g, '_')
+    const file = join(imageDir, `${safe}-${Date.now()}.${ext}`)
+    writeFileSync(file, Buffer.from(match[2], 'base64'))
+    return file
+})
+
+app.on('will-quit', () => {
+    if (imageDir) {
+        try { rmSync(imageDir, { recursive: true, force: true }) } catch { /* best effort */ }
+        imageDir = null
+    }
+})

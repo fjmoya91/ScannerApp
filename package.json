@@ -1,8 +1,8 @@
 {
     "name": "scanner-app",
     "productName": "Scanner App",
-    "version": "1.0.0",
-    "description": "Offline Document Rasterizer",
+    "version": "2.2.0",
+    "description": "Editor de documentos offline: unir, páginas, texto, firma y exportación",
     "main": "dist-electron/main.js",
     "scripts": {
         "dev": "vite",
@@ -11,13 +11,15 @@
         "start": "vite"
     },
     "dependencies": {
+        "clsx": "^2.1.0",
+        "lucide-react": "^0.300.0",
+        "qrcode": "^1.5.4",
         "react": "^18.2.0",
         "react-dom": "^18.2.0",
-        "clsx": "^2.1.0",
-        "tailwind-merge": "^2.2.0",
-        "lucide-react": "^0.300.0"
+        "tailwind-merge": "^2.2.0"
     },
     "devDependencies": {
+        "@types/qrcode": "^1.5.6",
         "@types/react": "^18.2.43",
         "@types/react-dom": "^18.2.17",
         "@vitejs/plugin-react": "^4.2.1",
@@ -45,7 +47,7 @@
         ],
         "win": {
             "target": "nsis",
-            "signAndEditExecutable": false
+            "icon": "public/icon.ico"
         },
         "nsis": {
             "oneClick": false,
@@ -53,8 +55,13 @@
         },
         "extraResources": [
             {
-                "from": "engine/dist/engine.exe",
-                "to": "engine.exe"
+                "from": "engine",
+                "to": "engine",
+                "filter": [
+                    "**/*",
+                    "!dist",
+                    "!__pycache__"
+                ]
             }
         ]
     },

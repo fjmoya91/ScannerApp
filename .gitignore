@@ -32,3 +32,14 @@ engine/vendor/poppler/
 .idea/
 *.swp
 *.bak
+
+# Compilación alternativa: electron-builder escribe aquí cuando la app de
+# 'dist' está abierta y no se puede sobrescribir.
+dist2/
+
+# Main de Electron compilado que quedó suelto en la raíz; el bueno sale en
+# dist-electron/ con cada build.
+/main.js
+
+# Permisos locales de Claude Code: son de cada equipo.
+.claude/settings.local.json
