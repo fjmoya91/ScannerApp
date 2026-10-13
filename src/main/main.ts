@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain, dialog, shell, protocol } from 'electron'
 import * as signServer from './signServer'
 import { join, dirname, basename, resolve, extname } from 'node:path'
 import { spawn, ChildProcess } from 'node:child_process'
-import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { writeFileSync, readFileSync, mkdtempSync, rmSync, existsSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 
 process.env.DIST = join(__dirname, '../build/renderer')
@@ -541,6 +541,7 @@ $out = @(Get-ChildItem 'Cert:\CurrentUser\My' | Where-Object { $_.HasPrivateKey 
         email = $_.GetNameInfo($mail, $false)
         notBefore = $_.NotBefore.ToString('o')
         notAfter = $_.NotAfter.ToString('o')
+        subject = $_.Subject
         expired = ($_.NotAfter -lt $now)
         canSign = [bool]$canSign
     }
@@ -592,6 +593,36 @@ ipcMain.handle('phone-sign-stop', () => {
 })
 
 app.on('will-quit', () => signServer.cerrar())
+
+// ------------------------------------------------------- estilos de firma
+//
+// Como «Crear estilo de firma» de Acrobat: el logo, qué texto sale... Se guardan
+// en la carpeta de datos del usuario, que una actualización no toca, y así
+// cada firma nueva sale ya con el estilo de siempre.
+
+const stylesFile = () => join(app.getPath('userData'), 'estilos-firma.json')
+
+ipcMain.handle('signature-styles-load', () => {
+    try {
+        const data = JSON.parse(readFileSync(stylesFile(), 'utf-8'))
+        return {
+            styles: Array.isArray(data?.styles) ? data.styles : [],
+            current: typeof data?.current === 'string' ? data.current : null,
+        }
+    } catch {
+        return { styles: [], current: null }
+    }
+})
+
+ipcMain.handle('signature-styles-save', (_e, data: { styles: unknown[]; current: string | null }) => {
+    if (!data || !Array.isArray(data.styles)) return false
+    const target = stylesFile()
+    // Primero a un temporal y luego encima: un corte a medias no deja el
+    // fichero roto y los estilos perdidos.
+    writeFileSync(`${target}.tmp`, JSON.stringify({ styles: data.styles, current: data.current ?? null }), 'utf-8')
+    renameSync(`${target}.tmp`, target)
+    return true
+})
 
 // --------------------------------------------------------------- imágenes
 //

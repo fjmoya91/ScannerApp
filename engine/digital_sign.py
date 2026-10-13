@@ -85,7 +85,30 @@ def _describe(cert):
     }
     if email:
         info["email"] = email
+    info["dn"] = _distinguished_name(cert.subject)
     return info
+
+
+# Nombres cortos de los atributos que cryptography deja como OID numérico.
+_DN_NAMES = {
+    "2.5.4.5": "serialNumber", "2.5.4.4": "sn", "2.5.4.42": "givenName",
+    "2.5.4.97": "organizationIdentifier", "2.5.4.12": "title",
+    "2.5.4.13": "description", "1.2.840.113549.1.9.1": "email",
+}
+
+
+def _distinguished_name(name):
+    """El «nombre distintivo» como lo escribe Acrobat: cn=…, o=…, c=ES."""
+    parts = []
+    for attr in reversed(list(name)):
+        key = _DN_NAMES.get(attr.oid.dotted_string)
+        if key is None:
+            key = attr.rfc4514_string().split("=", 1)[0]
+            if key[:1].isdigit():
+                continue
+            key = key.lower()
+        parts.append(f"{key}={attr.value}")
+    return ", ".join(parts)
 
 
 def _check_validity(info):
@@ -553,11 +576,16 @@ def _appearance_pdf(path, width, height, rotation, signer, details, appearance):
     """
     font = _font()
     image = appearance.get("image")
-    show_name = appearance.get("name", True)
-    show_details = appearance.get("details", True)
-    left_kind = "image" if image else ("name" if show_name else None)
+    graphic = appearance.get("graphic")
+    if graphic is None:
+        # Formato anterior: {name, details, image}
+        graphic = "image" if image else ("name" if appearance.get("name", True) else "none")
+    if graphic == "image" and not image:
+        graphic = "name"
+    left_kind = graphic if graphic in ("image", "name") else None
+    show_details = bool(details)
     if not left_kind and not show_details:
-        show_details = True  # una firma visible tiene que mostrar algo
+        left_kind = "name"  # una firma visible tiene que mostrar algo
 
     doc = fitz.open()
     page = doc.new_page(width=width, height=height)
@@ -574,12 +602,22 @@ def _appearance_pdf(path, width, height, rotation, signer, details, appearance):
         left, right = None, inner
 
     if left_kind == "image":
-        page.insert_image(left, stream=_image_bytes(image), keep_proportion=True)
+        # Encajada a mano, centrada y sin deformar: keep_proportion de PyMuPDF
+        # estiraba algunos PNG con transparencia (un logo redondo salía ovalado).
+        data = _image_bytes(image)
+        pix = fitz.Pixmap(data)
+        scale = min(left.width / max(1, pix.width), left.height / max(1, pix.height))
+        w, h = pix.width * scale, pix.height * scale
+        cx, cy = (left.x0 + left.x1) / 2, (left.y0 + left.y1) / 2
+        page.insert_image(fitz.Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2),
+                          stream=data, keep_proportion=False)
     elif left_kind == "name":
         _draw_text(page, left, [signer], font, max_size=left.height, leading=1.12)
     if right is not None:
+        # Con pocas líneas (sin etiquetas, por ejemplo) la letra puede crecer
+        # algo más, como en Acrobat; con muchas, la limita el propio alto.
         _draw_text(page, right, details, font,
-                   max_size=max(4.0, min(right.height / 4.2, 14.0)))
+                   max_size=max(4.0, min(right.height / max(3.2, len(details) + 0.6), 14.0)))
 
     try:
         doc.subset_fonts()
@@ -596,6 +634,37 @@ def _appearance_pdf(path, width, height, rotation, signer, details, appearance):
         doc = final
     doc.save(path, garbage=3, deflate=True)
     doc.close()
+
+
+def _details(appearance, cn, dn, when, reason, location):
+    """Las líneas de texto del sello, según el estilo.
+
+    ``appearance["text"]`` dice cuáles van (como «Configurar texto» de Acrobat):
+    name, date, reason, location, dn y labels (las etiquetas «Firmado
+    digitalmente por», «Fecha:»…). Sin ``text`` es el formato anterior:
+    todo con etiquetas, o nada si ``details`` es False.
+    """
+    text = appearance.get("text")
+    if text is None:
+        if appearance.get("details", True) is False:
+            return []
+        text = {"name": True, "date": True, "reason": True, "location": True,
+                "dn": False, "labels": True}
+    labels = bool(text.get("labels", True))
+    lines = []
+    if text.get("name", True):
+        if labels:
+            lines.append("Firmado digitalmente por")
+        lines.append(cn)
+    if text.get("dn") and dn:
+        lines.append(("DN: " if labels else "") + dn)
+    if text.get("reason", True) and reason:
+        lines.append(("Motivo: " if labels else "") + reason)
+    if text.get("location", True) and location:
+        lines.append(("Ubicación: " if labels else "") + location)
+    if text.get("date", True):
+        lines.append(("Fecha: " if labels else "") + _acrobat_date(when))
+    return lines
 
 
 # ===================================================================== documento
@@ -735,14 +804,11 @@ async def _sign_async(spec, data, output, warnings):
         if box is not None:
             _progress("Dibujando la firma…", 45)
             when = dt.datetime.now().astimezone()
-            details = ["Firmado digitalmente por", cn, "Fecha: " + _acrobat_date(when)]
-            if reason:
-                details.append("Motivo: " + reason)
-            if location:
-                details.append("Ubicación: " + location)
+            appearance = spec.get("appearance") or {}
+            details = _details(appearance, cn, info.get("dn") or "", when, reason, location)
             ap_path = os.path.join(tmp_dir, "apariencia.pdf")
             _appearance_pdf(ap_path, view_size[0], view_size[1], rotation, cn, details,
-                            spec.get("appearance") or {})
+                            appearance)
             style = StaticStampStyle.from_pdf_file(
                 ap_path, border_width=0, background_opacity=1.0,
                 background_layout=layout.SimpleBoxLayoutRule(

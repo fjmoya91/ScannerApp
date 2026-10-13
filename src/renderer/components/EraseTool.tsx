@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Eraser, Loader2, ChevronLeft, ChevronRight, ScanLine, Save, FolderOpen,
+    Eraser, Loader2, ScanLine, Save, FolderOpen,
     ZoomIn, ZoomOut, ShieldCheck,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { Box, DocPage, EraseBatch, EraseBox, PagePreview } from '../types';
+import { PageNav } from './PageNav';
 
 interface EraseToolProps {
     pages: DocPage[];
@@ -350,25 +351,7 @@ export const EraseTool: React.FC<EraseToolProps> = ({
             {/* página */}
             <div className="min-w-0">
                 <div className="flex items-center justify-center gap-2 mb-3">
-                    <button
-                        onClick={() => onPageChange(pageIndex - 1)}
-                        disabled={pageIndex <= 0}
-                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                        title="Página anterior"
-                    >
-                        <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <span className="text-xs font-semibold text-slate-600 w-28 text-center">
-                        Página {pageIndex + 1} de {pages.length}
-                    </span>
-                    <button
-                        onClick={() => onPageChange(pageIndex + 1)}
-                        disabled={pageIndex >= pages.length - 1}
-                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                        title="Página siguiente"
-                    >
-                        <ChevronRight className="w-4 h-4" />
-                    </button>
+                    <PageNav pageIndex={pageIndex} pageCount={pages.length} onPageChange={onPageChange} />
 
                     <div className="flex items-center gap-0.5 ml-4 pl-4 border-l border-slate-200">
                         <button

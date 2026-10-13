@@ -1,14 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-    PenTool, Check, Loader2, ChevronLeft, ChevronRight, CreditCard, Upload,
+    PenTool, Check, Loader2, CreditCard, Upload,
     Pencil, AlertTriangle, Plus, ScanLine, FolderOpen, X, Smartphone, ShieldCheck,
 } from 'lucide-react';
 import clsx from 'clsx';
-import { Box, CertificateChoice, CertificateInfo, DocPage } from '../types';
+import { Box, CertificateChoice, CertificateInfo, DocPage, SignatureStyle } from '../types';
 import {
     CertBoxLayer, DigitalSignPanel, DigitalOptions, DEFAULT_DIGITAL, rememberedDigital,
 } from './DigitalSign';
 import { SignaturePad } from './SignaturePad';
+import { PageNav } from './PageNav';
 import { PhoneSignModal } from './PhoneSignModal';
 import { SignaturePlacement, Placement } from './SignaturePlacement';
 import { ExtractedInk, INSTRUMENTS, DEFAULT_INSTRUMENT } from '../lib/ink';
@@ -33,7 +34,11 @@ interface SignToolProps {
     onDigitalSign: (spec: {
         cert: CertificateChoice; page: number; rect: number[] | null;
         reason: string; location: string;
-        appearance: { name: boolean; details: boolean; image: string | null };
+        appearance: {
+            graphic: 'none' | 'name' | 'image';
+            image: string | null;
+            text: SignatureStyle['text'];
+        };
         lock: boolean; timestamp: boolean;
     }) => void;
     /** El último documento firmado con certificado. */
@@ -50,8 +55,12 @@ export const SignTool: React.FC<SignToolProps> = ({
     // para las dos: con certificado puede ir dentro del sello.
     const [mode, setMode] = useState<'hand' | 'cert'>('hand');
     const [digital, setDigital] = useState<DigitalOptions>(() => {
-        const { thumbprint: _ignored, ...kept } = rememberedDigital();
-        return { ...DEFAULT_DIGITAL, ...kept, cert: null, signer: null };
+        const { reason, location, lock, timestamp } = rememberedDigital();
+        return {
+            ...DEFAULT_DIGITAL,
+            reason: reason ?? '', location: location ?? '',
+            lock: lock ?? false, timestamp: timestamp ?? false,
+        };
     });
     const [certBox, setCertBox] = useState<Box | null>(null);
     const [signature, setSignature] = useState<string | null>(null);
@@ -252,6 +261,7 @@ export const SignTool: React.FC<SignToolProps> = ({
     const signDigitally = () => {
         if (!digital.cert || !page) return;
         if (!digital.invisible && !certBox) return;
+        const { style } = digital;
         onDigitalSign({
             cert: digital.cert,
             page: page.index,
@@ -259,10 +269,14 @@ export const SignTool: React.FC<SignToolProps> = ({
                 ? null : [certBox.x0, certBox.y0, certBox.x1, certBox.y1],
             reason: digital.reason.trim(),
             location: digital.location.trim(),
+            // El estilo, ya resuelto: «mi firma manuscrita» es la de «A mano»
+            // si la hay, y si no, el nombre.
             appearance: {
-                name: digital.showName,
-                details: digital.showDetails,
-                image: digital.useImage && signature ? signature : null,
+                graphic: style.graphic === 'hand' ? (signature ? 'image' : 'name')
+                    : style.graphic === 'image' && !style.image ? 'name' : style.graphic,
+                image: style.graphic === 'hand' ? signature
+                    : style.graphic === 'image' ? style.image ?? null : null,
+                text: style.text,
             },
             lock: digital.lock,
             timestamp: digital.timestamp,
@@ -274,23 +288,7 @@ export const SignTool: React.FC<SignToolProps> = ({
             {/* page */}
             <div>
                 <div className="flex items-center justify-center gap-2 mb-3">
-                    <button
-                        onClick={() => onPageChange(pageIndex - 1)}
-                        disabled={pageIndex <= 0}
-                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                    >
-                        <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <span className="text-xs font-semibold text-slate-600">
-                        Página {pageIndex + 1} de {pages.length}
-                    </span>
-                    <button
-                        onClick={() => onPageChange(pageIndex + 1)}
-                        disabled={pageIndex >= pages.length - 1}
-                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                    >
-                        <ChevronRight className="w-4 h-4" />
-                    </button>
+                    <PageNav pageIndex={pageIndex} pageCount={pages.length} onPageChange={onPageChange} />
                 </div>
 
                 <div className="flex justify-center">
@@ -318,7 +316,7 @@ export const SignTool: React.FC<SignToolProps> = ({
                                 onChange={setCertBox}
                                 pageAspect={page ? page.width / page.height : 0.707}
                                 options={digital}
-                                image={digital.useImage ? signatureUrl : null}
+                                hand={signatureUrl}
                             />
                         )}
 
@@ -388,7 +386,7 @@ export const SignTool: React.FC<SignToolProps> = ({
                         options={digital}
                         onChange={(change) => setDigital(current => ({ ...current, ...change }))}
                         placed={!!certBox}
-                        hasImage={!!signatureUrl}
+                        hand={signatureUrl}
                         certInfo={certInfo}
                         onCheck={onCheckCertificate}
                         onSign={signDigitally}

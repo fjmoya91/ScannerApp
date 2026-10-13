@@ -218,6 +218,37 @@ export interface StoreCertificate {
     notBefore: string;
     notAfter: string;
     expired: boolean;
+    /** El nombre distintivo, como lo da Windows: CN=…, O=…, C=ES */
+    subject?: string;
+}
+
+/**
+ * Un estilo de firma con certificado, como «Configurar estilo de firma» de
+ * Acrobat: qué va a la izquierda (el gráfico) y qué líneas de texto a la derecha.
+ */
+export interface SignatureStyle {
+    id: string;
+    title: string;
+    /** Nada, el nombre en grande, una imagen importada (un logo) o la firma de «A mano». */
+    graphic: 'none' | 'name' | 'image' | 'hand';
+    /** La imagen importada, como data URL. */
+    image?: string | null;
+    text: {
+        name: boolean;
+        date: boolean;
+        reason: boolean;
+        location: boolean;
+        /** Nombre distintivo: cn=…, serialNumber=…, c=ES */
+        dn: boolean;
+        /** «Firmado digitalmente por», «Fecha:», «Motivo:»… */
+        labels: boolean;
+    };
+}
+
+export interface SignatureStyles {
+    styles: SignatureStyle[];
+    /** El que se usó la última vez: sale elegido por defecto. */
+    current: string | null;
 }
 
 /** Lo que el motor lee de un certificado (`cert-info`). */
@@ -230,6 +261,7 @@ export interface CertificateInfo {
     notYetValid?: boolean;
     email?: string;
     serial?: string;
+    dn?: string;
 }
 
 /** Con qué se firma: un fichero .pfx/.p12 o un certificado instalado en Windows. */
@@ -249,6 +281,8 @@ export interface ElectronAPI {
     selectSaveFile: (defaultName: string) => Promise<string | null>;
     selectFiles: (options?: { images?: boolean; certificate?: boolean }) => Promise<string[]>;
     listCertificates: () => Promise<StoreCertificate[]>;
+    loadSignatureStyles: () => Promise<SignatureStyles>;
+    saveSignatureStyles: (data: SignatureStyles) => Promise<boolean>;
     saveTempImage: (dataUrl: string, name?: string) => Promise<string | null>;
 
     /** Enlace temporal para firmar desde el móvil por la red local. */

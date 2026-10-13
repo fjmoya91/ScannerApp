@@ -25,7 +25,9 @@ const FAKE_PAGE = 'data:image/svg+xml;utf8,' + encodeURIComponent(`
   <text x="70" y="716" font-family="Arial" font-size="9" fill="#666">Fdo.</text>
 </svg>`);
 
-const FAKE_PAGES: DocPage[] = [{ index: 0, width: 595, height: 842, rotation: 0, thumb: FAKE_PAGE }];
+// Veinte páginas, para probar a ir a una escribiendo su número.
+const FAKE_PAGES: DocPage[] = Array.from({ length: 20 }, (_, index) =>
+    ({ index, width: 595, height: 842, rotation: 0, thumb: FAKE_PAGE }));
 
 /**
  * El motor no existe en el navegador. Se simula lo justo para poder recorrer la
@@ -36,6 +38,11 @@ if (!window.api) {
         // Elegir certificado devuelve uno de mentira; imágenes, nada.
         selectFiles: async (o?: { certificate?: boolean }) => (o?.certificate ? ['C:/certs/mi_certificado.p12'] : []),
         confirmDiscard: async () => true,
+        // Los estilos de firma, en memoria del navegador en vez de en un fichero.
+        loadSignatureStyles: async () => {
+            try { return JSON.parse(localStorage.getItem('pad.styles') ?? '') } catch { return { styles: [], current: null }; }
+        },
+        saveSignatureStyles: async (data: unknown) => { localStorage.setItem('pad.styles', JSON.stringify(data)); return true; },
         // Sin Electron no hay almacén de certificados: dos de mentira, uno caducado.
         listCertificates: async () => [
             { thumbprint: 'AAA', name: 'GARCÍA LÓPEZ MARÍA - 12345678Z', issuer: 'AC FNMT Usuarios', notBefore: '2025-01-01', notAfter: '2029-03-01', expired: false },
@@ -67,6 +74,7 @@ const PadPlayground: React.FC = () => {
     // estampado y ACUMULA las firmas sobre una página. Sin pintarlas, estampar
     // parecía no hacer nada y se leía como un fallo.
     const [stamps, setStamps] = useState<Stamp[]>([]);
+    const [fakePage, setFakePage] = useState(0);
     const [certInfo, setCertInfo] = useState<CertificateInfo | { error: string } | null>(null);
     const [signed, setSigned] = useState<{ path: string; signer?: string } | null>(null);
 
@@ -126,11 +134,11 @@ const PadPlayground: React.FC = () => {
                     <div className="bg-white rounded-3xl p-6">
                         <SignTool
                             pages={FAKE_PAGES}
-                            pageIndex={0}
+                            pageIndex={fakePage}
                             preview={FAKE_PAGE}
                             loading={false}
                             busy={false}
-                            onPageChange={() => { }}
+                            onPageChange={setFakePage}
                             stamped={stamps.length}
                             lastOutput={null}
                             onStamp={(s) => setStamps((all) => [...all, s as Stamp])}

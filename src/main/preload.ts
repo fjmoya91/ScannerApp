@@ -25,6 +25,9 @@ const api = {
         ipcRenderer.invoke('select-files', options ?? {}),
     /** Certificados personales del almacén de Windows con los que se puede firmar */
     listCertificates: () => ipcRenderer.invoke('list-certificates'),
+    /** Estilos de firma guardados (logo, texto...), como en Acrobat */
+    loadSignatureStyles: () => ipcRenderer.invoke('signature-styles-load'),
+    saveSignatureStyles: (data: any) => ipcRenderer.invoke('signature-styles-save', data),
     /** Deja una imagen dibujada en pantalla como fichero, para el motor */
     saveTempImage: (dataUrl: string, name?: string) =>
         ipcRenderer.invoke('save-temp-image', { dataUrl, name }),

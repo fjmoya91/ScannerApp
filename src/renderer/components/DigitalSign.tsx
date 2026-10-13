@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
     ShieldCheck, KeyRound, FileKey2, RefreshCw, Loader2, Lock, Clock, Check,
-    AlertTriangle, FolderOpen, EyeOff, BadgeCheck,
+    AlertTriangle, FolderOpen, EyeOff, BadgeCheck, Pencil, Plus, Trash2, ImagePlus, X,
 } from 'lucide-react';
 import clsx from 'clsx';
-import { Box, CertificateChoice, CertificateInfo, StoreCertificate } from '../types';
+import {
+    Box, CertificateChoice, CertificateInfo, SignatureStyle, StoreCertificate,
+} from '../types';
 
 /**
  * Firmar con certificado, como «Firmar con certificado» de Acrobat.
@@ -15,33 +17,57 @@ import { Box, CertificateChoice, CertificateInfo, StoreCertificate } from '../ty
  * abrirlo, y por eso se guarda aparte y el documento de trabajo sigue editable.
  */
 
+/** El de siempre de Acrobat: el nombre en grande y «Firmado digitalmente por…». */
+export const STANDARD_STYLE: SignatureStyle = {
+    id: 'estandar',
+    title: 'Estándar',
+    graphic: 'name',
+    image: null,
+    text: { name: true, date: true, reason: true, location: true, dn: false, labels: true },
+};
+
 export interface DigitalOptions {
     cert: CertificateChoice | null;
     /** El nombre que saldrá en el sello, para enseñarlo ya en la página. */
     signer: string | null;
+    /** El nombre distintivo del certificado (cn=…, c=ES), por si el estilo lo lleva. */
+    dn: string | null;
     reason: string;
     location: string;
-    showName: boolean;
-    showDetails: boolean;
-    /** Poner la firma manuscrita (la de la otra pestaña) en lugar del nombre. */
-    useImage: boolean;
+    /** Cómo se ve el sello: gráfico y texto. */
+    style: SignatureStyle;
     invisible: boolean;
     lock: boolean;
     timestamp: boolean;
 }
 
 export const DEFAULT_DIGITAL: DigitalOptions = {
-    cert: null, signer: null, reason: '', location: '',
-    showName: true, showDetails: true, useImage: false,
+    cert: null, signer: null, dn: null, reason: '', location: '',
+    style: STANDARD_STYLE,
     invisible: false, lock: false, timestamp: false,
 };
 
 /** Lo que se recuerda entre sesiones. Nunca la contraseña. */
 const MEMORY = 'scannerapp.digital';
 
-export function rememberedDigital(): Partial<DigitalOptions> & { thumbprint?: string } {
+interface Remembered {
+    reason?: string;
+    location?: string;
+    lock?: boolean;
+    timestamp?: boolean;
+    thumbprint?: string;
+}
+
+export function rememberedDigital(): Remembered {
     try {
-        return JSON.parse(localStorage.getItem(MEMORY) ?? '{}');
+        const data = JSON.parse(localStorage.getItem(MEMORY) ?? '{}');
+        return {
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            location: typeof data.location === 'string' ? data.location : undefined,
+            lock: typeof data.lock === 'boolean' ? data.lock : undefined,
+            timestamp: typeof data.timestamp === 'boolean' ? data.timestamp : undefined,
+            thumbprint: typeof data.thumbprint === 'string' ? data.thumbprint : undefined,
+        };
     } catch {
         return {};
     }
@@ -49,11 +75,13 @@ export function rememberedDigital(): Partial<DigitalOptions> & { thumbprint?: st
 
 function remember(options: DigitalOptions) {
     try {
+        // El certificado elegido sólo se pisa al elegir OTRO de Windows: sin
+        // nada elegido todavía (al abrir) se conserva el de la última vez.
+        const thumbprint = options.cert?.kind === 'store'
+            ? options.cert.thumbprint : rememberedDigital().thumbprint;
         localStorage.setItem(MEMORY, JSON.stringify({
             reason: options.reason, location: options.location,
-            showName: options.showName, showDetails: options.showDetails,
-            lock: options.lock, timestamp: options.timestamp,
-            thumbprint: options.cert?.kind === 'store' ? options.cert.thumbprint : undefined,
+            lock: options.lock, timestamp: options.timestamp, thumbprint,
         }));
     } catch { /* sin memoria, no pasa nada */ }
 }
@@ -73,6 +101,86 @@ const day = (iso: string) => {
     return Number.isNaN(date.getTime()) ? iso : date.toLocaleDateString('es-ES');
 };
 
+/** «CN=X, SERIALNUMBER=…, C=ES» de Windows, escrito como lo pone Acrobat. */
+export const dnOf = (subject?: string | null) =>
+    (subject ?? '').replace(/(^|,\s*)([A-Za-z]+)=/g, (_m, sep, key) => `${sep}${key.toLowerCase()}=`) || null;
+
+/**
+ * Las líneas de texto del sello, en el mismo orden que las escribe el motor
+ * (`_details` en digital_sign.py): nombre, nombre distintivo, motivo,
+ * ubicación y fecha.
+ */
+export function stampLines(style: SignatureStyle, data: {
+    signer: string; dn?: string | null; reason?: string; location?: string; date: string;
+}) {
+    const { text } = style;
+    const tag = (label: string) => (text.labels ? label : '');
+    const lines: string[] = [];
+    if (text.name) {
+        if (text.labels) lines.push('Firmado digitalmente por');
+        lines.push(data.signer);
+    }
+    if (text.dn && data.dn) lines.push(tag('DN: ') + data.dn);
+    if (text.reason && data.reason?.trim()) lines.push(tag('Motivo: ') + data.reason.trim());
+    if (text.location && data.location?.trim()) lines.push(tag('Ubicación: ') + data.location.trim());
+    if (text.date) lines.push(tag('Fecha: ') + data.date);
+    return lines;
+}
+
+/**
+ * Lo que va a salir en el sello, aproximado (el de verdad lo dibuja el motor).
+ * Usa unidades del contenedor (cqh/cqw): quien lo monte tiene que ponerle
+ * `containerType: 'size'` a la caja que lo envuelve.
+ */
+export const StampPreview: React.FC<{
+    style: SignatureStyle;
+    signer: string;
+    dn?: string | null;
+    reason?: string;
+    location?: string;
+    /** La firma de «A mano», si el estilo la usa. */
+    hand?: string | null;
+}> = ({ style, signer, dn, reason, location, hand }) => {
+    const [now, setNow] = useState(acrobatDate());
+    useEffect(() => {
+        const timer = window.setInterval(() => setNow(acrobatDate()), 1000);
+        return () => window.clearInterval(timer);
+    }, []);
+
+    const lines = stampLines(style, { signer, dn, reason, location, date: now });
+    const src = style.graphic === 'hand' ? hand : style.graphic === 'image' ? style.image : null;
+    let left: 'image' | 'name' | null = style.graphic === 'none' ? null
+        : (style.graphic === 'image' || style.graphic === 'hand') ? (src ? 'image' : 'name') : 'name';
+    if (!left && !lines.length) left = 'name';
+    // Como el motor: con pocas líneas la letra crece (por el alto); con
+    // muchas, la limita el ancho de la columna.
+    const lineSize = 88 / Math.max(3.2, lines.length + 0.6);
+    const lineWidth = 11.4 / Math.max(3, lines.length);
+
+    return (
+        <div className="absolute inset-0 flex gap-[3%] p-[3%] pointer-events-none text-slate-900 overflow-hidden"
+            style={{ fontFamily: 'Arial, sans-serif' }}>
+            {left === 'image' && (
+                <div className="flex-1 flex items-center justify-center min-w-0">
+                    <img src={src!} alt="" className="max-w-full max-h-full object-contain" />
+                </div>
+            )}
+            {left === 'name' && (
+                <div className="flex-1 flex items-center min-w-0 leading-[1.1] break-words"
+                    style={{ fontSize: 'min(24cqh, 6.5cqw)' }}>
+                    {signer}
+                </div>
+            )}
+            {lines.length > 0 && (
+                <div className="flex-1 flex flex-col justify-center min-w-0 leading-[1.18] break-words"
+                    style={{ fontSize: `min(${lineSize.toFixed(1)}cqh, ${lineWidth.toFixed(1)}cqw)` }}>
+                    {lines.map((line, i) => <span key={i}>{line}</span>)}
+                </div>
+            )}
+        </div>
+    );
+};
+
 // ---------------------------------------------------------------------------
 // El recuadro sobre la página
 
@@ -82,7 +190,8 @@ interface CertBoxProps {
     /** Ancho / alto de la página, para que el recuadro por defecto salga apaisado. */
     pageAspect: number;
     options: DigitalOptions;
-    image: string | null;
+    /** La firma de «A mano», por si el estilo la pone en el sello. */
+    hand: string | null;
 }
 
 /**
@@ -90,17 +199,11 @@ interface CertBoxProps {
  * página, o un clic lo pone de un tamaño razonable. Después se mueve
  * arrastrándolo y se cambia de tamaño por la esquina.
  */
-export const CertBoxLayer: React.FC<CertBoxProps> = ({ value, onChange, pageAspect, options, image }) => {
+export const CertBoxLayer: React.FC<CertBoxProps> = ({ value, onChange, pageAspect, options, hand }) => {
     const layer = useRef<HTMLDivElement>(null);
     const gesture = useRef<{
         kind: 'draw' | 'move' | 'resize'; x: number; y: number; origin: Box | null; moved: boolean;
     } | null>(null);
-    const [now, setNow] = useState(acrobatDate());
-
-    useEffect(() => {
-        const timer = window.setInterval(() => setNow(acrobatDate()), 1000);
-        return () => window.clearInterval(timer);
-    }, []);
 
     const point = (e: { clientX: number; clientY: number }) => {
         const b = layer.current!.getBoundingClientRect();
@@ -169,10 +272,6 @@ export const CertBoxLayer: React.FC<CertBoxProps> = ({ value, onChange, pageAspe
         }
     };
 
-    const name = options.signer ?? 'Nombre del certificado';
-    const left = options.useImage && image ? 'image' : options.showName ? 'name' : null;
-    const details = options.showDetails || !left;
-
     return (
         <div
             ref={layer}
@@ -194,37 +293,220 @@ export const CertBoxLayer: React.FC<CertBoxProps> = ({ value, onChange, pageAspe
                     } as React.CSSProperties}
                     title="Arrastra para moverla; la esquina cambia el tamaño"
                 >
-                    {/* Lo que va a salir, aproximado: el sello lo dibuja el motor */}
-                    <div className="absolute inset-0 flex gap-[3%] p-[3%] pointer-events-none text-slate-900 overflow-hidden"
-                        style={{ fontFamily: 'Arial, sans-serif' }}>
-                        {left === 'image' && (
-                            <div className="flex-1 flex items-center justify-center min-w-0">
-                                <img src={image!} alt="" className="max-w-full max-h-full object-contain" />
-                            </div>
-                        )}
-                        {left === 'name' && (
-                            <div className="flex-1 flex items-center min-w-0 leading-[1.1] break-words"
-                                style={{ fontSize: 'min(24cqh, 6.5cqw)' }}>
-                                {name}
-                            </div>
-                        )}
-                        {details && (
-                            <div className="flex-1 flex flex-col justify-center min-w-0 leading-[1.18] break-words"
-                                style={{ fontSize: 'min(12cqh, 3.4cqw)' }}>
-                                <span>Firmado digitalmente por</span>
-                                <span>{name}</span>
-                                <span>Fecha: {now}</span>
-                                {options.reason.trim() && <span>Motivo: {options.reason.trim()}</span>}
-                                {options.location.trim() && <span>Ubicación: {options.location.trim()}</span>}
-                            </div>
-                        )}
-                    </div>
+                    <StampPreview
+                        style={options.style}
+                        signer={options.signer ?? 'Nombre del certificado'}
+                        dn={options.dn}
+                        reason={options.reason}
+                        location={options.location}
+                        hand={hand}
+                    />
                     <span
                         onPointerDown={(e) => start(e, 'resize')}
                         className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 bg-indigo-500 border-2 border-white rounded-full cursor-nwse-resize shadow"
                     />
                 </div>
             )}
+        </div>
+    );
+};
+
+// ---------------------------------------------------------------------------
+// Configurar estilo de firma
+
+/**
+ * Una imagen para el sello, como data URL: reducida si es enorme (el sello
+ * mide unos centímetros y el estilo se guarda entero), sin perder la
+ * transparencia de un PNG.
+ */
+async function importGraphic(file: File): Promise<string> {
+    const original = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('No se pudo leer esa imagen.'));
+        el.src = original;
+    });
+    const longest = Math.max(img.naturalWidth, img.naturalHeight);
+    if (longest <= 900) return original;
+    const scale = 900 / longest;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return file.type === 'image/jpeg'
+        ? canvas.toDataURL('image/jpeg', 0.92)
+        : canvas.toDataURL('image/png');
+}
+
+const StyleEditor: React.FC<{
+    initial: SignatureStyle;
+    signer: string;
+    dn: string | null;
+    hand: string | null;
+    onCancel: () => void;
+    onSave: (style: SignatureStyle) => void;
+}> = ({ initial, signer, dn, hand, onCancel, onSave }) => {
+    const [style, setStyle] = useState<SignatureStyle>(initial);
+    const [error, setError] = useState<string | null>(null);
+    const fileRef = useRef<HTMLInputElement>(null);
+    const set = (change: Partial<SignatureStyle>) => setStyle(s => ({ ...s, ...change }));
+    const setText = (key: keyof SignatureStyle['text'], value: boolean) =>
+        setStyle(s => ({ ...s, text: { ...s.text, [key]: value } }));
+
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [onCancel]);
+
+    const valid = style.title.trim() && !(style.graphic === 'image' && !style.image);
+
+    return (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-6" onPointerDown={onCancel}>
+            <div
+                className="bg-white rounded-3xl shadow-2xl w-full max-w-xl max-h-full overflow-auto p-6 space-y-5"
+                onPointerDown={(e) => e.stopPropagation()}
+            >
+                <div className="flex items-center justify-between">
+                    <h2 className="text-base font-bold text-slate-800">Configurar estilo de firma</h2>
+                    <button onClick={onCancel} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100">
+                        <X className="w-4 h-4" />
+                    </button>
+                </div>
+
+                <label className="block">
+                    <span className="text-xs font-bold text-slate-500">Título</span>
+                    <input
+                        value={style.title}
+                        onChange={(e) => set({ title: e.target.value })}
+                        placeholder="Por ejemplo: Brokergy con logo"
+                        className="mt-1 w-full text-sm border border-slate-200 rounded-xl px-3 py-2 focus:border-indigo-400 focus:outline-none"
+                        autoFocus
+                    />
+                </label>
+
+                <div>
+                    <p className="text-xs font-bold text-slate-500 mb-1.5">Vista previa</p>
+                    <div className="relative w-full border border-slate-200 rounded-xl bg-white"
+                        style={{ aspectRatio: '3.6 / 1', containerType: 'size' } as React.CSSProperties}>
+                        <StampPreview
+                            style={style}
+                            signer={signer}
+                            dn={dn}
+                            reason="Conforme"
+                            location="Tomelloso"
+                            hand={hand}
+                        />
+                    </div>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-5">
+                    <div>
+                        <p className="text-xs font-bold text-slate-500 mb-2">Gráfico (a la izquierda)</p>
+                        <div className="space-y-1.5">
+                            {([
+                                { id: 'none', label: 'Sin gráfico' },
+                                { id: 'image', label: 'Imagen importada (logo, sello…)' },
+                                { id: 'name', label: 'Nombre en grande' },
+                                { id: 'hand', label: 'Mi firma manuscrita (de «A mano»)' },
+                            ] as const).map(option => (
+                                <label key={option.id} className="flex items-center gap-2 text-xs text-slate-600">
+                                    <input
+                                        type="radio" name="graphic" className="accent-indigo-600"
+                                        checked={style.graphic === option.id}
+                                        onChange={() => {
+                                            set({ graphic: option.id });
+                                            if (option.id === 'image' && !style.image) fileRef.current?.click();
+                                        }}
+                                    />
+                                    {option.label}
+                                </label>
+                            ))}
+                        </div>
+                        {style.graphic === 'image' && (
+                            <button
+                                onClick={() => fileRef.current?.click()}
+                                className="mt-2 w-full flex items-center gap-2 rounded-xl border-2 border-dashed border-slate-300 hover:border-indigo-400 px-3 py-2 text-left"
+                            >
+                                {style.image
+                                    ? <img src={style.image} alt="" className="h-10 w-10 object-contain" />
+                                    : <ImagePlus className="w-5 h-5 text-slate-400" />}
+                                <span className="text-[11px] font-semibold text-slate-500">
+                                    {style.image ? 'Cambiar imagen…' : 'Elegir imagen (PNG o JPG)…'}
+                                </span>
+                            </button>
+                        )}
+                        {style.graphic === 'hand' && !hand && (
+                            <p className="mt-2 text-[10px] text-slate-400">
+                                Cuando no haya firma en «A mano», saldrá el nombre.
+                            </p>
+                        )}
+                        <input
+                            ref={fileRef}
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            onChange={async (e) => {
+                                const [file] = Array.from(e.target.files ?? []);
+                                e.target.value = '';
+                                if (!file) return;
+                                try {
+                                    setError(null);
+                                    set({ image: await importGraphic(file), graphic: 'image' });
+                                } catch (err: any) {
+                                    setError(err?.message ?? 'No se pudo usar esa imagen.');
+                                }
+                            }}
+                        />
+                    </div>
+
+                    <div>
+                        <p className="text-xs font-bold text-slate-500 mb-2">Texto (a la derecha)</p>
+                        <div className="space-y-1.5">
+                            {([
+                                { key: 'name', label: 'Nombre' },
+                                { key: 'date', label: 'Fecha' },
+                                { key: 'reason', label: 'Motivo' },
+                                { key: 'location', label: 'Ubicación' },
+                                { key: 'dn', label: 'Nombre distintivo' },
+                                { key: 'labels', label: 'Etiquetas («Firmado digitalmente por», «Fecha:»…)' },
+                            ] as const).map(option => (
+                                <label key={option.key} className="flex items-center gap-2 text-xs text-slate-600">
+                                    <input
+                                        type="checkbox" className="accent-indigo-600"
+                                        checked={style.text[option.key]}
+                                        onChange={(e) => setText(option.key, e.target.checked)}
+                                    />
+                                    {option.label}
+                                </label>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+
+                {error && (
+                    <p className="text-[11px] text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">{error}</p>
+                )}
+
+                <div className="flex justify-end gap-2 pt-1">
+                    <button onClick={onCancel} className="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 hover:bg-slate-100">
+                        Cancelar
+                    </button>
+                    <button
+                        onClick={() => valid && onSave({ ...style, title: style.title.trim() })}
+                        disabled={!valid}
+                        className="px-5 py-2 rounded-xl text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-300"
+                    >
+                        Guardar estilo
+                    </button>
+                </div>
+            </div>
         </div>
     );
 };
@@ -237,8 +519,8 @@ interface PanelProps {
     options: DigitalOptions;
     onChange: (change: Partial<DigitalOptions>) => void;
     placed: boolean;
-    /** Hay una firma manuscrita cargada en la otra pestaña. */
-    hasImage: boolean;
+    /** La firma manuscrita cargada en la otra pestaña, si hay. */
+    hand: string | null;
     /** Lo último que dijo el motor de un .pfx: quién es, o por qué no vale. */
     certInfo: (CertificateInfo & { error?: undefined }) | { error: string } | null;
     onCheck: (cert: CertificateChoice) => void;
@@ -248,7 +530,7 @@ interface PanelProps {
 }
 
 export const DigitalSignPanel: React.FC<PanelProps> = ({
-    busy, options, onChange, placed, hasImage, certInfo, onCheck, onSign, signed, onOpenOutput,
+    busy, options, onChange, placed, hand, certInfo, onCheck, onSign, signed, onOpenOutput,
 }) => {
     const [store, setStore] = useState<StoreCertificate[] | null>(null);
     const [loadingStore, setLoadingStore] = useState(false);
@@ -256,6 +538,15 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
     const [pfxPath, setPfxPath] = useState<string | null>(null);
     const [password, setPassword] = useState('');
     const [checking, setChecking] = useState(false);
+    const [styles, setStyles] = useState<SignatureStyle[]>([]);
+    const [editing, setEditing] = useState<SignatureStyle | null>(null);
+    // El de la última vez, leído ANTES de que nada lo pise al montar.
+    const lastThumb = useRef(rememberedDigital().thumbprint);
+
+    const chooseStore = (cert: StoreCertificate) => {
+        lastThumb.current = cert.thumbprint;
+        onChange({ cert: { kind: 'store', thumbprint: cert.thumbprint }, signer: cert.name, dn: dnOf(cert.subject) });
+    };
 
     const loadStore = async () => {
         setLoadingStore(true);
@@ -264,11 +555,10 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
             setStore(list);
             // El que se usó la última vez, si sigue ahí; si no, el primero vigente.
             if (!options.cert || options.cert.kind === 'store') {
-                const last = rememberedDigital().thumbprint;
-                const pick = list.find(c => c.thumbprint === (options.cert as any)?.thumbprint)
-                    ?? list.find(c => c.thumbprint === last && !c.expired)
+                const current = (options.cert as any)?.thumbprint ?? lastThumb.current;
+                const pick = list.find(c => c.thumbprint === current && !c.expired)
                     ?? list.find(c => !c.expired);
-                if (pick) onChange({ cert: { kind: 'store', thumbprint: pick.thumbprint }, signer: pick.name });
+                if (pick) chooseStore(pick);
             }
         } catch {
             setStore([]);
@@ -279,6 +569,15 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
 
     useEffect(() => {
         loadStore();
+        // Los estilos guardados, y el que se usó la última vez.
+        (async () => {
+            try {
+                const data = await window.api.loadSignatureStyles();
+                setStyles(data.styles);
+                const pick = data.styles.find(s => s.id === data.current);
+                if (pick) onChange({ style: pick });
+            } catch { /* sin estilos guardados: el estándar */ }
+        })();
         // Una vez al abrir el panel.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
@@ -291,18 +590,49 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
         setChecking(false);
         if (!('error' in certInfo && certInfo.error) && pfxPath) {
             const info = certInfo as CertificateInfo;
-            onChange({ cert: { kind: 'pfx', path: pfxPath, password }, signer: info.name });
+            onChange({ cert: { kind: 'pfx', path: pfxPath, password }, signer: info.name, dn: info.dn ?? null });
         }
         // Sólo cuando llega la respuesta.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [certInfo]);
+
+    const persist = (list: SignatureStyle[], current: string) => {
+        setStyles(list);
+        window.api.saveSignatureStyles({ styles: list, current }).catch(() => { /* se pierde al cerrar */ });
+    };
+
+    const allStyles = [STANDARD_STYLE, ...styles];
+    const isCustom = options.style.id !== STANDARD_STYLE.id;
+
+    const pickStyle = (id: string) => {
+        const style = allStyles.find(s => s.id === id) ?? STANDARD_STYLE;
+        onChange({ style });
+        persist(styles, style.id);
+    };
+
+    const saveStyle = (style: SignatureStyle) => {
+        const list = styles.some(s => s.id === style.id)
+            ? styles.map(s => (s.id === style.id ? style : s))
+            : [...styles, style];
+        persist(list, style.id);
+        onChange({ style });
+        setEditing(null);
+    };
+
+    const deleteStyle = () => {
+        if (!isCustom) return;
+        if (!window.confirm(`¿Eliminar el estilo «${options.style.title}»?`)) return;
+        const list = styles.filter(s => s.id !== options.style.id);
+        persist(list, STANDARD_STYLE.id);
+        onChange({ style: STANDARD_STYLE });
+    };
 
     const pickPfx = async () => {
         const [path] = await window.api.selectFiles({ certificate: true });
         if (!path) return;
         setPfxPath(path);
         setPassword('');
-        if (options.cert?.kind === 'pfx') onChange({ cert: null, signer: null });
+        if (options.cert?.kind === 'pfx') onChange({ cert: null, signer: null, dn: null });
     };
 
     const checkPfx = () => {
@@ -336,13 +666,12 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                                 // Se firma con lo que se ve: cambiar de pestaña
                                 // suelta el certificado de la otra.
                                 if (tab.id === 'pfx' && options.cert?.kind === 'store') {
-                                    onChange({ cert: null, signer: null });
+                                    onChange({ cert: null, signer: null, dn: null });
                                 } else if (tab.id === 'store' && options.cert?.kind !== 'store') {
-                                    const pick = store?.find(c => c.thumbprint === rememberedDigital().thumbprint && !c.expired)
+                                    const pick = store?.find(c => c.thumbprint === lastThumb.current && !c.expired)
                                         ?? store?.find(c => !c.expired);
-                                    onChange(pick
-                                        ? { cert: { kind: 'store', thumbprint: pick.thumbprint }, signer: pick.name }
-                                        : { cert: null, signer: null });
+                                    if (pick) chooseStore(pick);
+                                    else onChange({ cert: null, signer: null, dn: null });
                                 }
                             }}
                             className={clsx("text-[11px] font-bold py-1.5 rounded-lg transition-colors",
@@ -373,7 +702,7 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                                     <button
                                         key={cert.thumbprint}
                                         disabled={cert.expired}
-                                        onClick={() => onChange({ cert: { kind: 'store', thumbprint: cert.thumbprint }, signer: cert.name })}
+                                        onClick={() => chooseStore(cert)}
                                         className={clsx(
                                             "w-full text-left rounded-xl border px-3 py-2 transition-colors",
                                             chosen ? "border-indigo-400 bg-indigo-50 ring-1 ring-indigo-300"
@@ -432,7 +761,7 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                                     value={password}
                                     onChange={(e) => {
                                         setPassword(e.target.value);
-                                        if (pfxOk) onChange({ cert: null, signer: null });
+                                        if (pfxOk) onChange({ cert: null, signer: null, dn: null });
                                     }}
                                     placeholder="Contraseña del certificado"
                                     autoComplete="off"
@@ -473,26 +802,45 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                     <EyeOff className="w-3.5 h-3.5 text-slate-400" /> Firma invisible (sin sello en la página)
                 </label>
                 {!options.invisible && (
-                    <>
-                        <label className="flex items-center gap-2 text-xs text-slate-600">
-                            <input type="checkbox" className="accent-indigo-600" checked={options.showName}
-                                onChange={(e) => onChange({ showName: e.target.checked })} />
-                            Nombre en grande
-                        </label>
-                        <label className="flex items-center gap-2 text-xs text-slate-600">
-                            <input type="checkbox" className="accent-indigo-600" checked={options.showDetails}
-                                onChange={(e) => onChange({ showDetails: e.target.checked })} />
-                            «Firmado digitalmente por…» y la fecha
-                        </label>
-                        <label className={clsx("flex items-center gap-2 text-xs",
-                            hasImage ? "text-slate-600" : "text-slate-300")}
-                            title={hasImage ? '' : 'Carga o dibuja antes tu firma en «A mano»'}>
-                            <input type="checkbox" className="accent-indigo-600" disabled={!hasImage}
-                                checked={options.useImage && hasImage}
-                                onChange={(e) => onChange({ useImage: e.target.checked })} />
-                            Con mi firma manuscrita en lugar del nombre
-                        </label>
-                    </>
+                    <div>
+                        <span className="text-[11px] font-semibold text-slate-500">Estilo de firma</span>
+                        <div className="mt-1 flex items-center gap-1">
+                            <select
+                                value={options.style.id}
+                                onChange={(e) => pickStyle(e.target.value)}
+                                className="flex-1 min-w-0 text-xs border border-slate-200 rounded-lg px-2 py-1.5 focus:border-indigo-400 focus:outline-none"
+                            >
+                                {allStyles.map(s => <option key={s.id} value={s.id}>{s.title}</option>)}
+                            </select>
+                            <button
+                                onClick={() => setEditing(options.style)}
+                                disabled={!isCustom}
+                                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                title={isCustom ? 'Editar este estilo' : 'El estándar no se edita: crea uno nuevo'}
+                            >
+                                <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                                onClick={() => setEditing({
+                                    ...options.style,
+                                    id: `estilo-${Date.now()}`,
+                                    title: isCustom ? `${options.style.title} (copia)` : '',
+                                })}
+                                className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50"
+                                title="Crear un estilo (con tu logo, por ejemplo)"
+                            >
+                                <Plus className="w-4 h-4" />
+                            </button>
+                            <button
+                                onClick={deleteStyle}
+                                disabled={!isCustom}
+                                className="p-1.5 rounded-lg text-red-500 hover:bg-red-50 disabled:opacity-30"
+                                title="Eliminar este estilo"
+                            >
+                                <Trash2 className="w-4 h-4" />
+                            </button>
+                        </div>
+                    </div>
                 )}
                 <div className="grid grid-cols-2 gap-1.5 pt-1">
                     <input
@@ -565,6 +913,17 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                         <FolderOpen className="w-3.5 h-3.5" /> Ver en la carpeta
                     </button>
                 </div>
+            )}
+
+            {editing && (
+                <StyleEditor
+                    initial={editing}
+                    signer={options.signer ?? 'NOMBRE DEL CERTIFICADO'}
+                    dn={options.dn}
+                    hand={hand}
+                    onCancel={() => setEditing(null)}
+                    onSave={saveStyle}
+                />
             )}
         </div>
     );

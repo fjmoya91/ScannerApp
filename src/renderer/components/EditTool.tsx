@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-    Bold, Italic, Trash2, Undo2, Type, Check, Loader2, ChevronLeft, ChevronRight,
+    Bold, Italic, Trash2, Undo2, Type, Check, Loader2,
     MousePointer2, Image as ImageIcon, AlertTriangle, Move,
     AlignLeft, AlignCenter, AlignRight, Download, ScanLine, FolderOpen, X, Info,
     Superscript, Subscript, MoveHorizontal, WrapText, ImagePlus, ZoomIn, ZoomOut, BoxSelect,
@@ -13,6 +13,7 @@ import clsx from 'clsx';
 import { EditorPage, FontFamily, ItemDraft, TextRun } from '../types';
 import { baselineOffset, declareEmbedded, declareFonts, preloadFonts } from '../lib/fonts';
 import { merge as mergeRuns, restyle, runsOf, styleIn, textOf } from '../lib/runs';
+import { PageNav } from './PageNav';
 
 interface EditToolProps {
     page: EditorPage | null;
@@ -1612,24 +1613,8 @@ export const EditTool: React.FC<EditToolProps> = ({
                 no encima de la página. */}
             <div className="mb-2 bg-white border border-slate-200 rounded-2xl sticky -top-6 z-20 shadow-sm">
                 <div className="flex items-center gap-2 p-2">
-                    <div className="flex items-center gap-1 pr-2 border-r border-slate-100">
-                        <button
-                            onClick={() => onPageChange(pageIndex - 1)}
-                            disabled={pageIndex <= 0}
-                            className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                        >
-                            <ChevronLeft className="w-4 h-4" />
-                        </button>
-                        <span className="text-xs font-semibold text-slate-600 w-16 text-center">
-                            Pág. {pageIndex + 1} / {pageCount}
-                        </span>
-                        <button
-                            onClick={() => onPageChange(pageIndex + 1)}
-                            disabled={pageIndex >= pageCount - 1}
-                            className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                        >
-                            <ChevronRight className="w-4 h-4" />
-                        </button>
+                    <div className="flex items-center pr-2 border-r border-slate-100">
+                        <PageNav pageIndex={pageIndex} pageCount={pageCount} onPageChange={onPageChange} compact />
                     </div>
 
                     <button
