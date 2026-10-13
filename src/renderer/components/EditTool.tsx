@@ -3,7 +3,11 @@ import {
     Bold, Italic, Trash2, Undo2, Type, Check, Loader2, ChevronLeft, ChevronRight,
     MousePointer2, Image as ImageIcon, AlertTriangle, Move,
     AlignLeft, AlignCenter, AlignRight, Download, ScanLine, FolderOpen, X, Info,
-    Superscript, Subscript, MoveHorizontal, WrapText,
+    Superscript, Subscript, MoveHorizontal, WrapText, ImagePlus, ZoomIn, ZoomOut, BoxSelect,
+    Copy, CopyPlus, Scissors, ClipboardPaste,
+    AlignStartVertical, AlignCenterVertical, AlignEndVertical,
+    AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
+    AlignHorizontalDistributeCenter, AlignVerticalDistributeCenter,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { EditorPage, FontFamily, ItemDraft, TextRun } from '../types';
@@ -26,13 +30,24 @@ interface EditToolProps {
     /** Lo último que se descargó, para poder ir a verlo. */
     lastOutput: string | null;
     onOpenOutput: (path: string) => void;
+    /**
+     * Deshacer lo que todavía no se ha aplicado. Lo usa la barra de arriba:
+     * mientras haya algo de esto, Ctrl+Z deshace aquí antes que en el documento.
+     */
+    historyRef?: React.MutableRefObject<EditHistory | null>;
+    onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
+}
+
+export interface EditHistory {
+    undo: () => void;
+    redo: () => void;
 }
 
 /**
- * Mover la caja, estirar una imagen por la esquina, o el ancho de un texto por
- * su lateral derecho (`e`) o izquierdo (`w`).
+ * Mover la caja (o todo lo seleccionado), estirar una imagen por una de sus
+ * esquinas, o el ancho de un texto por su lateral derecho (`e`) o izquierdo (`w`).
  */
-type DragMode = 'move' | 'corner' | 'e' | 'w';
+type DragMode = 'move' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se';
 
 /** Ancho en píxeles del marco por el que se arrastra una caja seleccionada. */
 const FRAME = 7;
@@ -261,13 +276,121 @@ const InlineText: React.FC<InlineTextProps> = ({
 };
 
 // ---------------------------------------------------------------------------
+// Guías de alineación
+//
+// Como las «guías inteligentes» de Acrobat: al arrastrar, los bordes y el
+// centro de lo que se mueve se pegan a los de los demás objetos —y al centro de
+// la página— cuando pasan cerca, y se pinta una línea entre los que quedan
+// alineados. Así dos importes quedan en la misma columna o dos renglones a la
+// misma altura sin tener que medir. Con Alt pulsado no se pega a nada.
+
+type Rect = { x0: number; y0: number; x1: number; y1: number };
+
+/** Una línea de alineación: dónde está y el tramo que cubre. */
+interface Guide { axis: 'x' | 'y'; at: number; from: number; to: number }
+
+/** Un borde o un centro al que algo se puede pegar, y el objeto que lo pone. */
+interface Target { at: number; from: number; to: number }
+
+/** Píxeles a los que un borde se pega al de otro objeto. */
+const SNAP = 5;
+
+const boxOf = (item: ItemDraft): Rect => ({ x0: item.x0, y0: item.y0, x1: item.x1, y1: item.y1 });
+
+const union = (rects: Rect[]): Rect => ({
+    x0: Math.min(...rects.map(r => r.x0)), y0: Math.min(...rects.map(r => r.y0)),
+    x1: Math.max(...rects.map(r => r.x1)), y1: Math.max(...rects.map(r => r.y1)),
+});
+
+const stopsX = (r: Rect) => [r.x0, (r.x0 + r.x1) / 2, r.x1];
+const stopsY = (r: Rect) => [r.y0, (r.y0 + r.y1) / 2, r.y1];
+
+/** Los bordes y el centro de lo que se queda quieto, más el centro de la página. */
+function targetsOf(rects: Rect[]) {
+    const x: Target[] = [{ at: 0.5, from: 0, to: 1 }];
+    const y: Target[] = [{ at: 0.5, from: 0, to: 1 }];
+    rects.forEach(r => {
+        stopsX(r).forEach(at => x.push({ at, from: r.y0, to: r.y1 }));
+        stopsY(r).forEach(at => y.push({ at, from: r.x0, to: r.x1 }));
+    });
+    return { x, y };
+}
+
+/** Lo que hay que corregir para que alguno de `mine` caiga sobre una guía cercana. */
+function snapAxis(mine: number[], targets: Target[], tolerance: number) {
+    let best = 0;
+    let found = false;
+    for (const m of mine) {
+        for (const t of targets) {
+            const d = t.at - m;
+            if (Math.abs(d) <= tolerance && (!found || Math.abs(d) < Math.abs(best))) {
+                best = d;
+                found = true;
+            }
+        }
+    }
+    return best;
+}
+
+/** Las guías sobre las que ha quedado `mine`, cada una de punta a punta de lo que alinea. */
+function guidesOn(axis: 'x' | 'y', mine: number[], span: [number, number],
+    targets: Target[], epsilon: number): Guide[] {
+    const out = new Map<number, Guide>();
+    for (const m of mine) {
+        for (const t of targets) {
+            if (Math.abs(t.at - m) > epsilon) continue;
+            const key = Math.round(t.at * 1e4);
+            const guide = out.get(key) ?? { axis, at: t.at, from: span[0], to: span[1] };
+            guide.from = Math.min(guide.from, t.from);
+            guide.to = Math.max(guide.to, t.to);
+            out.set(key, guide);
+        }
+    }
+    return [...out.values()];
+}
+
+/** Escalones del zoom, como los del desplegable de Acrobat. */
+const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+
+/** Píxeles por punto a zoom 100 %: la página a su tamaño de papel. */
+const PX_PER_PT = 96 / 72;
+
+/** Cuánto se separa lo pegado o duplicado de su original, en puntos. */
+const PASTE_STEP = 10;
+
+/** Cambios seguidos del mismo tipo (flechas, tamaño, color) son un solo «deshacer». */
+const MERGE_MS = 800;
+
+/** Lo que compara dos estados del editor para saber si deshacer cambiaría algo. */
+const fingerprint = (list: ItemDraft[]) => JSON.stringify(list.map(i => [
+    i.id, i.text, i.runs, !!i.deleted, i.align, i.wrap, i.leading,
+    ...[i.x0, i.y0, i.x1, i.y1].map(v => Math.round(v * 1e4)),
+]));
+
+const readImage = (file: File) => new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+});
+
+const naturalSize = (url: string) => new Promise<{ w: number; h: number }>((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ w: img.naturalWidth || 1, h: img.naturalHeight || 1 });
+    img.onerror = () => resolve({ w: 1, h: 1 });
+    img.src = url;
+});
+
+// ---------------------------------------------------------------------------
 
 export const EditTool: React.FC<EditToolProps> = ({
     page, fonts, pageCount, pageIndex, loading, busy, onPageChange, onApply,
-    onSave, onScan, lastOutput, onOpenOutput,
+    onSave, onScan, lastOutput, onOpenOutput, historyRef, onHistoryChange,
 }) => {
     const [items, setItems] = useState<ItemDraft[]>([]);
-    const [selectedId, setSelectedId] = useState<string | null>(null);
+    // Lo seleccionado. Puede ser más de uno, como en Acrobat: con Mayús o Ctrl
+    // al hacer clic, o arrastrando un recuadro sobre la página.
+    const [selection, setSelection] = useState<string[]>([]);
     const [editingId, setEditingId] = useState<string | null>(null);
     const [caret, setCaret] = useState<{ x: number; y: number } | null>(null);
     const [adding, setAdding] = useState(false);
@@ -279,21 +402,45 @@ export const EditTool: React.FC<EditToolProps> = ({
     // Lo que hay marcado ahora mismo. En estado, no sólo en la referencia, para
     // que la barra de herramientas refleje el formato de lo que se selecciona.
     const [marks, setMarks] = useState<{ start: number; end: number } | null>(null);
+    const [guides, setGuides] = useState<Guide[]>([]);
+    const [marquee, setMarquee] = useState<Rect | null>(null);
+    /** null: la página se ajusta al ancho. Si no, el zoom (1 = tamaño real). */
+    const [zoom, setZoom] = useState<number | null>(null);
+    const [outlines, setOutlines] = useState(false);
+    const [menu, setMenu] = useState<{ x: number; y: number; at: { x: number; y: number } } | null>(null);
+    const [historyTick, setHistoryTick] = useState(0);
 
     const canvasRef = useRef<HTMLDivElement>(null);
+    const stageRef = useRef<HTMLDivElement>(null);
     const editorRef = useRef<HTMLDivElement>(null);
+    const menuRef = useRef<HTMLDivElement>(null);
+    const fileRef = useRef<HTMLInputElement>(null);
     /** Lo último que estuvo seleccionado dentro del texto que se edita. */
     const marked = useRef<{ start: number; end: number } | null>(null);
     /**
-     * El arrastre en curso. Se guarda dónde empezó y cómo era la caja entonces:
-     * cada movimiento se calcula desde ahí, no sumando pasitos, para que al
-     * chocar con el borde de la página la caja no se despegue del cursor.
+     * El arrastre en curso. Se guarda dónde empezó y cómo era cada caja
+     * entonces: cada movimiento se calcula desde ahí, no sumando pasitos, para
+     * que al chocar con el borde de la página la caja no se despegue del cursor.
      */
     const drag = useRef<{
-        mode: DragMode; id: string; x: number; y: number; tentative: boolean;
-        origin: { x0: number; y0: number; x1: number; y1: number };
+        mode: DragMode; id: string; x: number; y: number;
+        tentative: boolean; toggle: boolean; recorded: boolean;
+        origins: Record<string, Rect>;
+    } | null>(null);
+    /** El recuadro de selección mientras se arrastra sobre la página vacía. */
+    const lasso = useRef<{
+        x: number; y: number; additive: boolean; base: string[];
+        clicked: string | null; moved: boolean; clientX: number; clientY: number;
     } | null>(null);
     const newCount = useRef(0);
+    const itemsRef = useRef(items);
+    itemsRef.current = items;
+    /** Deshacer y rehacer lo que todavía no se ha aplicado al documento. */
+    const history = useRef<{ undo: ItemDraft[][]; redo: ItemDraft[][]; key: string; at: number }>(
+        { undo: [], redo: [], key: '', at: 0 });
+    /** Lo copiado con Ctrl+C. Sobrevive al cambio de página: se puede pegar en otra. */
+    const clip = useRef<ItemDraft[] | null>(null);
+    const pasteCount = useRef(0);
 
     // Todas las fuentes del equipo, listas para dibujar con ellas
     useEffect(() => { declareFonts(fonts); }, [fonts]);
@@ -307,9 +454,15 @@ export const EditTool: React.FC<EditToolProps> = ({
             ...item,
             origin: { x0: item.x0, y0: item.y0, x1: item.x1, y1: item.y1 },
         })));
-        setSelectedId(null);
+        setSelection([]);
         setEditingId(null);
         setAdding(false);
+        setGuides([]);
+        setMenu(null);
+        // Lo que se deshacía era de la página de antes, o de antes de aplicar.
+        history.current = { undo: [], redo: [], key: '', at: 0 };
+        pasteCount.current = 0;
+        setHistoryTick(n => n + 1);
 
         // Que estén cargadas ANTES de escribir encima: si no, la primera
         // pulsación se dibuja con una sustituta y el texto baila.
@@ -405,13 +558,76 @@ export const EditTool: React.FC<EditToolProps> = ({
             setItems(prev => prev.map(i => (updates.has(i.id) ? { ...i, ...updates.get(i.id) } : i)));
         }
     });
+
+    const selectedId = selection.length === 1 ? selection[0] : null;
     const selected = items.find(i => i.id === selectedId) ?? null;
-    const changed = items.filter(i => i.dirty && !(i.isNew && !(i.text ?? '').trim()));
+    const picked = items.filter(i => selection.includes(i.id));
+    const pickedTexts = picked.filter(i => i.kind === 'text' && !i.deleted);
+    const changed = items.filter(i => i.dirty && !(i.isNew && !(i.text ?? '').trim() && i.kind === 'text'));
 
     const patch = useCallback((id: string, values: Partial<ItemDraft>) => {
         setItems(prev => prev.map(item =>
             item.id === id ? { ...item, ...values, dirty: true } : item));
     }, []);
+
+    // ------------------------------------------------------------ deshacer
+    /**
+     * Apunta el estado de ahora para poder volver a él. Con `key`, los cambios
+     * seguidos del mismo tipo —una ristra de flechas, arrastrar el color— van
+     * juntos: deshacer los quita todos de una vez, no píxel a píxel.
+     */
+    const record = useCallback((key = '') => {
+        const h = history.current;
+        const now = Date.now();
+        if (key && key === h.key && now - h.at < MERGE_MS) {
+            h.at = now;
+            return;
+        }
+        h.undo.push(itemsRef.current);
+        if (h.undo.length > 100) h.undo.shift();
+        h.redo = [];
+        h.key = key;
+        h.at = now;
+        setHistoryTick(n => n + 1);
+    }, []);
+
+    const travel = useCallback((from: 'undo' | 'redo') => {
+        const h = history.current;
+        const stack = h[from];
+        const other = from === 'undo' ? h.redo : h.undo;
+        const now = fingerprint(itemsRef.current);
+        // Se saltan los estados iguales al de ahora (entrar a escribir y salir
+        // sin tocar nada apunta uno): deshacer tiene que verse siempre.
+        while (stack.length) {
+            const snapshot = stack.pop()!;
+            if (fingerprint(snapshot) === now) continue;
+            other.push(itemsRef.current);
+            setItems(snapshot);
+            setEditingId(null);
+            setSelection(sel => sel.filter(id => snapshot.some(i => i.id === id)));
+            break;
+        }
+        h.key = '';
+        setHistoryTick(n => n + 1);
+    }, []);
+
+    useEffect(() => {
+        const h = history.current;
+        onHistoryChange?.({ canUndo: h.undo.length > 0, canRedo: h.redo.length > 0 });
+        // Sólo cuando cambia la historia.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [historyTick]);
+
+    useEffect(() => {
+        if (historyRef) historyRef.current = { undo: () => travel('undo'), redo: () => travel('redo') };
+        return () => {
+            if (historyRef) historyRef.current = null;
+        };
+    }, [historyRef, travel]);
+
+    // Al salir del editor, la barra de arriba vuelve a deshacer el documento.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    useEffect(() => () => onHistoryChange?.({ canUndo: false, canRedo: false }), []);
 
     // El formato que enseña la barra: el de lo seleccionado, no el del párrafo
     // entero. Con dos negritas y un texto normal marcados, la B no se ve activa.
@@ -421,13 +637,30 @@ export const EditTool: React.FC<EditToolProps> = ({
         ? styleIn(runs, range?.start ?? 0, range?.end ?? textOf(runs).length)
         : {};
 
+    /** Con varios textos marcados: lo que tienen en común, y en blanco lo que no. */
+    const common: Partial<TextRun> = (() => {
+        if (!pickedTexts.length) return {};
+        const styles = pickedTexts.map(i => {
+            const r = runsOf(i);
+            return styleIn(r, 0, textOf(r).length);
+        });
+        const out: Partial<TextRun> = { ...styles[0] };
+        for (const style of styles.slice(1)) {
+            (['fontLabel', 'size', 'color', 'bold', 'italic'] as const).forEach((key) => {
+                if (style[key] !== out[key]) (out as any)[key] = undefined;
+            });
+        }
+        return out;
+    })();
+
     /**
      * Cambia el formato de lo que haya seleccionado dentro del párrafo, o del
      * párrafo entero si no hay nada marcado. Es la diferencia entre poner en
      * negrita una palabra y ponerla toda la línea.
      */
-    const format = (change: Partial<TextRun> | ((run: TextRun) => Partial<TextRun>)) => {
+    const format = (change: Partial<TextRun> | ((run: TextRun) => Partial<TextRun>), key = '') => {
         if (!selected) return;
+        record(key);
         const live = editorRef.current;
         const at = (live && selectedRange(live)) || marked.current;
         const whole = { start: 0, end: 0 };
@@ -443,6 +676,42 @@ export const EditTool: React.FC<EditToolProps> = ({
             setReselect(at);
         }
         setRevision(n => n + 1);
+    };
+
+    /** El mismo cambio, a todos los textos seleccionados y enteros. */
+    const formatAll = (change: Partial<TextRun> | ((run: TextRun) => Partial<TextRun>), key = '') => {
+        const ids = pickedTexts.map(i => i.id);
+        if (!ids.length) return;
+        record(key);
+        setItems(prev => prev.map(item => {
+            if (!ids.includes(item.id)) return item;
+            const next = restyle(runsOf(item), 0, 0, change);
+            return { ...item, runs: next, text: textOf(next), dirty: true };
+        }));
+    };
+
+    /**
+     * Todos a un cuerpo. Cada tramo crece en la misma proporción que el
+     * párrafo, así que un superíndice sigue siendo superíndice.
+     */
+    const resizeAll = (size: number) => {
+        if (!size || size < 1) return;
+        const ids = pickedTexts.map(i => i.id);
+        record('size');
+        setItems(prev => prev.map(item => {
+            if (!ids.includes(item.id)) return item;
+            const current = item.size || runsOf(item)[0]?.size || 11;
+            const ratio = size / current;
+            const next = restyle(runsOf(item), 0, 0, run => ({
+                size: round(run.size * ratio),
+                rise: run.rise ? round(run.rise * ratio) : run.rise,
+                base: run.base ? round(run.base * ratio) : undefined,
+            }));
+            return {
+                ...item, runs: next, text: textOf(next), dirty: true, size,
+                leading: item.leading ? round(item.leading * ratio) : undefined,
+            };
+        }));
     };
 
     /**
@@ -475,6 +744,7 @@ export const EditTool: React.FC<EditToolProps> = ({
      * uno se queda en su sitio.
      */
     const joinLines = (item: ItemDraft) => {
+        record();
         const joined = runsOf(item).map(run => ({ ...run, text: run.text.replace(/ *\n+ */g, ' ') }));
         const next = mergeRuns(joined);
         patch(item.id, { runs: next, text: textOf(next) });
@@ -488,36 +758,297 @@ export const EditTool: React.FC<EditToolProps> = ({
     const resize = (item: ItemDraft, size: number) => {
         const previous = shown.size || item.size || 11;
         const ratio = previous > 0 ? size / previous : 1;
-        format({ size });
+        format({ size }, 'size');
         patch(item.id, {
             leading: item.leading ? Number((item.leading * ratio).toFixed(2)) : undefined,
         });
     };
 
+    /** Alinear el párrafo a la izquierda, al centro o a la derecha. */
+    const alignText = (value: number) => {
+        const ids = selection.length > 1 ? pickedTexts.map(i => i.id) : selected ? [selected.id] : [];
+        if (!ids.length) return;
+        record();
+        setItems(prev => prev.map(item => (ids.includes(item.id)
+            ? { ...item, align: value, dirty: true } : item)));
+    };
+
+    // ------------------------------------------------- varios a la vez
+    const moveTo = (item: ItemDraft, x0: number, y0: number): ItemDraft => ({
+        ...item, dirty: true, moved: true,
+        x0, x1: x0 + (item.x1 - item.x0), y0, y1: y0 + (item.y1 - item.y0),
+    });
+
+    /**
+     * Antes de alinear, cada texto tiene que tener su caja de verdad. Uno que
+     * no se ha tocado trae la que midió el motor; en cuanto cambia se vuelve a
+     * medir en pantalla y puede quedar un pelo más estrecho, así que alinear
+     * con la caja vieja dejaba los bordes desparejos. Se marcan, se deja que
+     * se midan, y entonces se alinea.
+     */
+    const settle = (ids: string[], then: () => void) => {
+        // También como movido: sin su línea base de origen el alto cambia un
+        // poco, y alinear abajo o al centro se haría con el alto de antes.
+        const fresh = itemsRef.current.some(i => ids.includes(i.id) && i.kind === 'text'
+            && !(i.dirty && i.moved));
+        if (!fresh) {
+            then();
+            return;
+        }
+        setItems(prev => prev.map(i => (ids.includes(i.id) && i.kind === 'text'
+            ? { ...i, dirty: true, moved: true } : i)));
+        // Medir es un efecto de layout, que corre al confirmar el cambio y no
+        // espera a que se pinte: un temporizador basta, y no se queda parado
+        // como un requestAnimationFrame con la ventana tapada.
+        window.setTimeout(then, 30);
+    };
+
+    /**
+     * «Alinear objetos» de Acrobat: todos al borde (o al centro) del que más
+     * sale por ese lado. A la izquierda, al que está más a la izquierda.
+     */
+    const alignObjects = (how: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') => {
+        const ids = picked.filter(i => !i.deleted).map(i => i.id);
+        if (ids.length < 2) return;
+        record();
+        settle(ids, () => {
+            const all = union(itemsRef.current.filter(i => ids.includes(i.id)).map(boxOf));
+            setItems(prev => prev.map(item => {
+                if (!ids.includes(item.id)) return item;
+                const w = item.x1 - item.x0;
+                const h = item.y1 - item.y0;
+                switch (how) {
+                    case 'left': return moveTo(item, all.x0, item.y0);
+                    case 'right': return moveTo(item, all.x1 - w, item.y0);
+                    case 'hcenter': return moveTo(item, (all.x0 + all.x1) / 2 - w / 2, item.y0);
+                    case 'top': return moveTo(item, item.x0, all.y0);
+                    case 'bottom': return moveTo(item, item.x0, all.y1 - h);
+                    default: return moveTo(item, item.x0, (all.y0 + all.y1) / 2 - h / 2);
+                }
+            }));
+        });
+    };
+
+    /** «Distribuir»: el primero y el último se quedan, y los huecos entre todos se igualan. */
+    const distribute = (axis: 'x' | 'y') => {
+        const ids = picked.filter(i => !i.deleted).map(i => i.id);
+        if (ids.length < 3) return;
+        record();
+        settle(ids, () => {
+            const start = (r: Rect) => (axis === 'x' ? r.x0 : r.y0);
+            const length = (r: Rect) => (axis === 'x' ? r.x1 - r.x0 : r.y1 - r.y0);
+            const sorted = itemsRef.current.filter(i => ids.includes(i.id))
+                .sort((a, b) => (start(a) + length(a) / 2) - (start(b) + length(b) / 2));
+            const first = sorted[0];
+            const last = sorted[sorted.length - 1];
+            const room = (start(last) + length(last)) - start(first);
+            const gap = (room - sorted.reduce((sum, i) => sum + length(i), 0)) / (sorted.length - 1);
+            const places = new Map<string, number>();
+            let at = start(first);
+            sorted.forEach(i => {
+                places.set(i.id, at);
+                at += length(i) + gap;
+            });
+            setItems(prev => prev.map(item => {
+                const place = places.get(item.id);
+                if (place === undefined) return item;
+                return axis === 'x' ? moveTo(item, place, item.y0) : moveTo(item, item.x0, place);
+            }));
+        });
+    };
+
+    /** Lo nuevo y lo vacío se va sin más; lo del documento queda marcado para borrar. */
+    const removeSelected = () => {
+        if (!selection.length) return;
+        const ids = selection;
+        record();
+        setEditingId(null);
+        setItems(prev => prev
+            .filter(i => !(i.isNew && ids.includes(i.id)))
+            .map(i => (ids.includes(i.id) ? { ...i, deleted: true, dirty: true } : i)));
+        setSelection(sel => sel.filter(id => itemsRef.current.some(i => i.id === id && !i.isNew)));
+    };
+
+    /** La papelera de la barra: borra, o recupera si ya estaba todo borrado. */
+    const toggleDelete = () => {
+        const kept = picked.filter(i => !i.isNew);
+        if (kept.length && kept.every(i => i.deleted) && picked.every(i => !i.isNew)) {
+            record();
+            const ids = kept.map(i => i.id);
+            setItems(prev => prev.map(i => (ids.includes(i.id) ? { ...i, deleted: false } : i)));
+        } else {
+            removeSelected();
+        }
+    };
+
+    const restoreSelected = () => {
+        const ids = selection;
+        if (!ids.length) return;
+        record();
+        setEditingId(null);
+        setItems(prev => prev
+            .filter(i => !(i.isNew && ids.includes(i.id)))
+            .map(i => {
+                if (!ids.includes(i.id)) return i;
+                const source = page?.items.find(s => s.id === i.id);
+                return source
+                    ? { ...source, origin: { x0: source.x0, y0: source.y0, x1: source.x1, y1: source.y1 } }
+                    : i;
+            }));
+        setSelection(sel => sel.filter(id => !id.startsWith('new')));
+    };
+
+    /** Una copia de un objeto, como objeto NUEVO de esta página. */
+    const cloneItem = (item: ItemDraft, dx: number, dy: number): ItemDraft => {
+        newCount.current += 1;
+        const copied = item.kind === 'text' ? runsOf(item).map(run => ({ ...run })) : undefined;
+        return {
+            ...item,
+            id: `new${newCount.current}`,
+            page: page?.index ?? item.page,
+            order: -1,
+            x0: item.x0 + dx, x1: item.x1 + dx, y0: item.y0 + dy, y1: item.y1 + dy,
+            runs: copied,
+            text: copied ? textOf(copied) : item.text,
+            // Se escribe como texto nuevo, sin la línea base del original.
+            baseline: undefined,
+            origin: undefined,
+            wrap: item.kind === 'text' ? wrapsOf(item) : undefined,
+            background: false,
+            isNew: true, dirty: true, moved: true, deleted: false,
+        };
+    };
+
+    const copy = () => {
+        const list = picked.filter(i => !i.deleted);
+        if (!list.length) return;
+        clip.current = list.map(i => ({ ...i, runs: i.kind === 'text' ? runsOf(i).map(r => ({ ...r })) : i.runs }));
+        pasteCount.current = 0;
+    };
+
+    const cut = () => {
+        copy();
+        removeSelected();
+    };
+
+    /** Pega lo copiado: donde se hizo clic derecho, o un poco desplazado. */
+    const paste = (at?: { x: number; y: number }) => {
+        const source = clip.current;
+        if (!source?.length || !page) return;
+        pasteCount.current += 1;
+        let dx: number;
+        let dy: number;
+        if (at) {
+            const group = union(source.map(boxOf));
+            dx = at.x - group.x0;
+            dy = at.y - group.y0;
+        } else {
+            dx = (PASTE_STEP * pasteCount.current) / page.width;
+            dy = (PASTE_STEP * pasteCount.current) / page.height;
+        }
+        const clones = source.map(i => cloneItem(i, dx, dy));
+        record();
+        setEditingId(null);
+        setItems(prev => [...prev, ...clones]);
+        setSelection(clones.map(c => c.id));
+    };
+
+    const duplicate = () => {
+        const list = picked.filter(i => !i.deleted);
+        if (!list.length || !page) return;
+        const clones = list.map(i => cloneItem(i, PASTE_STEP / page.width, PASTE_STEP / page.height));
+        record();
+        setEditingId(null);
+        setItems(prev => [...prev, ...clones]);
+        setSelection(clones.map(c => c.id));
+    };
+
+    const selectAll = () => {
+        setEditingId(null);
+        setSelection(items.filter(i => !i.background).map(i => i.id));
+    };
+
     // ------------------------------------------------------------ arrastrar
+    const pointAt = (e: { clientX: number; clientY: number }) => {
+        const bounds = canvasRef.current!.getBoundingClientRect();
+        return {
+            x: (e.clientX - bounds.left) / bounds.width,
+            y: (e.clientY - bounds.top) / bounds.height,
+        };
+    };
+
+    const beginEdit = (id: string, at: { x: number; y: number } | null) => {
+        record();
+        setSelection([id]);
+        setEditingId(id);
+        setCaret(at);
+    };
+
     /**
      * `tentative` es el gesto que todavía no ha decidido qué es: se pulsa sobre
-     * un texto y hasta que el puntero no recorre unos píxeles puede acabar
-     * siendo un clic para escribir o un arrastre para mover la caja.
+     * un objeto y hasta que el puntero no recorre unos píxeles puede acabar
+     * siendo un clic (escribir, o quedarse sólo con ese) o un arrastre.
+     *
+     * Con Mayús o Ctrl el clic suma o resta de la selección, y arrastrar mueve
+     * todo lo seleccionado junto.
      */
     const startDrag = (e: React.PointerEvent, id: string, mode: DragMode,
         tentative = false) => {
-        e.preventDefault();
         e.stopPropagation();
+        if (e.button !== 0) return;
+        e.preventDefault();
+        setMenu(null);
         const item = items.find(i => i.id === id);
         if (!item) return;
+
+        const toggle = mode === 'move' && (e.shiftKey || e.ctrlKey || e.metaKey);
+        let group = selection;
+        if (toggle) {
+            group = selection.includes(id) ? selection.filter(s => s !== id) : [...selection, id];
+            setSelection(group);
+            setEditingId(null);
+            if (!group.includes(id)) return;
+        } else if (mode !== 'move' || !selection.includes(id)) {
+            group = [id];
+            setSelection(group);
+        }
+
         (e.target as HTMLElement).setPointerCapture(e.pointerId);
+        const origins: Record<string, Rect> = {};
+        const moving = mode === 'move' ? group : [id];
+        items.forEach(i => {
+            if (moving.includes(i.id) && !i.deleted) origins[i.id] = boxOf(i);
+        });
         drag.current = {
-            mode, id, x: e.clientX, y: e.clientY, tentative,
-            origin: { x0: item.x0, y0: item.y0, x1: item.x1, y1: item.y1 },
+            mode, id, x: e.clientX, y: e.clientY,
+            tentative: tentative || toggle, toggle, recorded: false, origins,
         };
-        setSelectedId(id);
         // Ensanchar mientras se escribe no interrumpe: se sigue escribiendo
         // con el cursor donde estaba, viendo cómo se reparte el texto.
         if (!(mode === 'e' || mode === 'w') || editingId !== id) setEditingId(null);
     };
 
     const onPointerMove = (e: React.PointerEvent) => {
+        const area = lasso.current;
+        if (area) {
+            if (!area.moved && Math.abs(e.clientX - area.clientX) + Math.abs(e.clientY - area.clientY) < 4) return;
+            area.moved = true;
+            const p = pointAt(e);
+            const rect = {
+                x0: Math.min(area.x, p.x), y0: Math.min(area.y, p.y),
+                x1: Math.max(area.x, p.x), y1: Math.max(area.y, p.y),
+            };
+            setMarquee(rect);
+            // Como en Acrobat: entra todo lo que toque el recuadro, no sólo lo
+            // que quede dentro entero. El fondo de una página escaneada no.
+            const hits = items
+                .filter(i => !i.background && i.x0 < rect.x1 && i.x1 > rect.x0
+                    && i.y0 < rect.y1 && i.y1 > rect.y0)
+                .map(i => i.id);
+            setSelection(area.additive ? [...new Set([...area.base, ...hits])] : hits);
+            return;
+        }
+
         let state = drag.current;
         if (!state || !box.width || !box.height) return;
 
@@ -529,114 +1060,256 @@ export const EditTool: React.FC<EditToolProps> = ({
             state = { ...state, tentative: false };
             drag.current = state;
         }
+        if (!state.recorded) {
+            record();
+            state.recorded = true;
+        }
 
-        const dx = (e.clientX - state.x) / box.width;
-        const dy = (e.clientY - state.y) / box.height;
-        const { mode, origin: o, id } = state;
-        const narrowest = MIN_BOX / box.width;
+        const rawDx = (e.clientX - state.x) / box.width;
+        const rawDy = (e.clientY - state.y) / box.height;
+        const { mode, origins, id } = state;
+        const ids = Object.keys(origins);
+        const snapping = !e.altKey;
+        const tolerance = { x: SNAP / box.width, y: SNAP / box.height };
+        const epsilon = { x: 0.5 / box.width, y: 0.5 / box.height };
+        const targets = targetsOf(items
+            .filter(i => !ids.includes(i.id) && !i.deleted && !i.background)
+            .map(boxOf));
+        const now = (iid: string) => items.find(i => i.id === iid);
 
-        setItems(prev => prev.map(item => {
-            if (item.id !== id) return item;
-            if (mode === 'move') {
-                // Se desplaza con el tamaño que tenga AHORA: el alto lo va
-                // ajustando el texto, no el que tenía al empezar a arrastrar.
-                const x0 = o.x0 + dx, y0 = o.y0 + dy;
+        if (mode === 'move') {
+            // Se desplaza con el tamaño que tenga AHORA: el alto lo va
+            // ajustando el texto, no el que tenía al empezar a arrastrar.
+            const proposed = (dx: number, dy: number) => union(ids.map((iid) => {
+                const o = origins[iid];
+                const current = now(iid) ?? { x0: o.x0, x1: o.x1, y0: o.y0, y1: o.y1 };
                 return {
-                    ...item, dirty: true, moved: true,
-                    x0, x1: x0 + (item.x1 - item.x0),
-                    y0, y1: y0 + (item.y1 - item.y0),
+                    x0: o.x0 + dx, y0: o.y0 + dy,
+                    x1: o.x0 + dx + (current.x1 - current.x0),
+                    y1: o.y0 + dy + (current.y1 - current.y0),
                 };
+            }));
+            let dx = rawDx;
+            let dy = rawDy;
+            let lines: Guide[] = [];
+            if (snapping && ids.length) {
+                const r = proposed(dx, dy);
+                dx += snapAxis(stopsX(r), targets.x, tolerance.x);
+                dy += snapAxis(stopsY(r), targets.y, tolerance.y);
+                const s = proposed(dx, dy);
+                lines = [
+                    ...guidesOn('x', stopsX(s), [s.y0, s.y1], targets.x, epsilon.x),
+                    ...guidesOn('y', stopsY(s), [s.x0, s.x1], targets.y, epsilon.y),
+                ];
             }
-            if (mode === 'corner') {
-                return {
-                    ...item, dirty: true,
-                    x1: Math.max(o.x0 + 0.01, o.x1 + dx),
-                    y1: Math.max(o.y0 + 0.005, o.y1 + dy),
-                };
-            }
+            setGuides(lines);
+            setItems(prev => prev.map(item => {
+                const o = origins[item.id];
+                return o ? moveTo(item, o.x0 + dx, o.y0 + dy) : item;
+            }));
+            return;
+        }
+
+        const o = origins[id];
+        if (!o) return;
+
+        if (mode === 'e' || mode === 'w') {
             // El ancho de un texto: hasta el borde de la página, sin tope
             // propio. El alto no se toca, lo pone el texto al repartirse.
-            return mode === 'e'
-                ? { ...item, dirty: true, wrap: true, x1: clamp(o.x1 + dx, o.x0 + narrowest, 1) }
-                : { ...item, dirty: true, wrap: true, x0: clamp(o.x0 + dx, 0, o.x1 - narrowest) };
-        }));
+            const narrowest = MIN_BOX / box.width;
+            let edge = mode === 'e'
+                ? clamp(o.x1 + rawDx, o.x0 + narrowest, 1)
+                : clamp(o.x0 + rawDx, 0, o.x1 - narrowest);
+            let lines: Guide[] = [];
+            if (snapping) {
+                edge += snapAxis([edge], targets.x, tolerance.x);
+                const current = now(id);
+                lines = guidesOn('x', [edge], [current?.y0 ?? o.y0, current?.y1 ?? o.y1],
+                    targets.x, epsilon.x);
+            }
+            setGuides(lines);
+            setItems(prev => prev.map(item => (item.id !== id ? item : mode === 'e'
+                ? { ...item, dirty: true, wrap: true, x1: edge }
+                : { ...item, dirty: true, wrap: true, x0: edge })));
+            return;
+        }
+
+        // Una esquina de imagen: sin deformarla. El motor la coloca siempre
+        // proporcionada, así que estirarla en pantalla mentiría.
+        const W = box.width;
+        const H = box.height;
+        const ow = (o.x1 - o.x0) * W;
+        const oh = (o.y1 - o.y0) * H;
+        const ratio = ow / Math.max(1, oh);
+        const sx = mode.includes('e') ? 1 : -1;
+        const sy = mode.includes('s') ? 1 : -1;
+        const byX = ow + sx * (e.clientX - state.x);
+        const byY = (oh + sy * (e.clientY - state.y)) * ratio;
+        const w = Math.max(12, Math.abs(byX - ow) >= Math.abs(byY - ow) ? byX : byY);
+        const h = w / ratio;
+        const x0 = sx > 0 ? o.x0 : o.x1 - w / W;
+        const y0 = sy > 0 ? o.y0 : o.y1 - h / H;
+        setItems(prev => prev.map(item => (item.id !== id ? item : {
+            ...item, dirty: true, moved: true, x0, y0, x1: x0 + w / W, y1: y0 + h / H,
+        })));
     };
 
     const endDrag = (e: React.PointerEvent) => {
+        const area = lasso.current;
+        if (area) {
+            lasso.current = null;
+            setMarquee(null);
+            try { canvasRef.current?.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+            // Un clic sin arrastrar sobre el fondo de una página escaneada: se
+            // selecciona la imagen, que es lo que hay debajo.
+            if (!area.moved && area.clicked) {
+                const id = area.clicked;
+                setSelection(area.additive
+                    ? (area.base.includes(id) ? area.base.filter(s => s !== id) : [...area.base, id])
+                    : [id]);
+            }
+            return;
+        }
+
         const state = drag.current;
         if (state) {
             try { (e.target as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-            // Se soltó sin llegar a mover: era un clic, así que a escribir,
-            // con el cursor donde se pulsó.
-            if (state.tentative) {
-                setEditingId(state.id);
-                setCaret({ x: state.x, y: state.y });
+            // Se soltó sin llegar a mover: era un clic. Sobre un texto, a
+            // escribir con el cursor donde se pulsó; sobre algo que estaba en
+            // un grupo, quedarse sólo con eso.
+            if (state.tentative && !state.toggle) {
+                const item = items.find(i => i.id === state.id);
+                if (item?.kind === 'text' && !item.deleted) {
+                    beginEdit(state.id, { x: state.x, y: state.y });
+                } else {
+                    setSelection([state.id]);
+                }
             }
         }
         drag.current = null;
+        setGuides([]);
     };
 
     /**
-     * El teclado sobre la caja seleccionada, cuando NO se está escribiendo
-     * dentro (ahí cada tecla es del texto): Supr la quita, Intro entra a
-     * escribir, las flechas la mueven un píxel —diez con Mayús— y Esc la suelta.
+     * El teclado sobre lo seleccionado, cuando NO se está escribiendo dentro
+     * (ahí cada tecla es del texto): Supr lo quita, Intro entra a escribir, las
+     * flechas lo mueven un píxel —diez con Mayús—, Esc lo suelta, y los atajos
+     * de siempre para copiar, cortar, pegar, duplicar y seleccionar todo.
+     *
+     * Sin dependencias: se vuelve a enganchar en cada pintado con lo de ahora.
      */
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
-            if (!selectedId || editingId) return;
-            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            if (editingId) return;
             const focused = document.activeElement as HTMLElement | null;
             if (focused && (focused.isContentEditable
                 || ['INPUT', 'TEXTAREA', 'SELECT'].includes(focused.tagName))) return;
-            const item = items.find(i => i.id === selectedId);
-            if (!item) return;
+            const key = event.key.toLowerCase();
+
+            if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+                const actions: Record<string, () => void> = {
+                    a: selectAll, c: copy, x: cut, d: duplicate, v: () => paste(),
+                };
+                if (actions[key]) {
+                    event.preventDefault();
+                    actions[key]();
+                }
+                return;
+            }
+            if (event.altKey) return;
+
+            if (event.key === 'Escape') {
+                if (menu) setMenu(null);
+                else if (adding) setAdding(false);
+                else setSelection([]);
+                return;
+            }
+            if (!picked.length) return;
 
             if (event.key === 'Delete' || event.key === 'Backspace') {
                 event.preventDefault();
-                if (item.isNew) {
-                    setItems(prev => prev.filter(i => i.id !== item.id));
-                    setSelectedId(null);
-                } else {
-                    patch(item.id, { deleted: true });
-                }
-            } else if (event.key === 'Enter' && item.kind === 'text' && !item.deleted) {
+                removeSelected();
+            } else if (event.key === 'Enter' && selected?.kind === 'text' && !selected.deleted) {
                 event.preventDefault();
-                setCaret(null);
-                setEditingId(item.id);
-            } else if (event.key === 'Escape') {
-                setSelectedId(null);
-            } else if (event.key.startsWith('Arrow') && box.width && box.height && !item.deleted) {
+                beginEdit(selected.id, null);
+            } else if (event.key.startsWith('Arrow') && box.width && box.height) {
                 event.preventDefault();
                 const step = event.shiftKey ? 10 : 1;
                 const dx = (event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0) / box.width;
                 const dy = (event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0) / box.height;
-                patch(item.id, {
-                    moved: true,
-                    x0: item.x0 + dx, x1: item.x1 + dx,
-                    y0: item.y0 + dy, y1: item.y1 + dy,
-                });
+                record('nudge');
+                setItems(prev => prev.map(item => (selection.includes(item.id) && !item.deleted
+                    ? moveTo(item, item.x0 + dx, item.y0 + dy) : item)));
             }
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [selectedId, editingId, items, box, patch]);
+    });
+
+    // El menú contextual se cierra al pulsar en cualquier otro sitio.
+    useEffect(() => {
+        if (!menu) return;
+        const close = (event: PointerEvent) => {
+            if (!menuRef.current?.contains(event.target as Node)) setMenu(null);
+        };
+        window.addEventListener('pointerdown', close, true);
+        return () => window.removeEventListener('pointerdown', close, true);
+    }, [menu]);
+
+    // ------------------------------------------------------------ zoom
+    const fitZoom = page && box.width ? box.width / (page.width * PX_PER_PT) : 1;
+    const zoomBy = (direction: number) => {
+        const current = zoom ?? fitZoom;
+        const next = direction > 0
+            ? ZOOMS.find(z => z > current + 0.01) ?? ZOOMS[ZOOMS.length - 1]
+            : [...ZOOMS].reverse().find(z => z < current - 0.01) ?? ZOOMS[0];
+        setZoom(next);
+    };
+    const zoomByRef = useRef(zoomBy);
+    zoomByRef.current = zoomBy;
+
+    // Ctrl + rueda acerca y aleja, como en cualquier visor de PDF. Escuchado a
+    // mano porque React engancha la rueda como pasiva y no deja frenar el zoom
+    // de la ventana entera.
+    useEffect(() => {
+        const node = stageRef.current;
+        if (!node) return;
+        const onWheel = (event: WheelEvent) => {
+            if (!event.ctrlKey) return;
+            event.preventDefault();
+            zoomByRef.current(event.deltaY < 0 ? 1 : -1);
+        };
+        node.addEventListener('wheel', onWheel, { passive: false });
+        return () => node.removeEventListener('wheel', onWheel);
+    }, [page]);
 
     // ------------------------------------------------------------ texto nuevo
     const onCanvasPointerDown = (e: React.PointerEvent) => {
+        setMenu(null);
+        if (e.button !== 0 || !canvasRef.current) return;
         if (!adding) {
+            // Sobre la página vacía (o el fondo de un escaneado): se empieza un
+            // recuadro de selección. Con Mayús o Ctrl, suma a lo que ya había.
             setEditingId(null);
-            setSelectedId(null);
+            const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+            const start = pointAt(e);
+            const holder = (e.target as HTMLElement).closest<HTMLElement>('[data-item]');
+            lasso.current = {
+                ...start, additive, base: additive ? selection : [],
+                clicked: holder?.dataset.item ?? null, moved: false,
+                clientX: e.clientX, clientY: e.clientY,
+            };
+            canvasRef.current.setPointerCapture(e.pointerId);
+            if (!additive) setSelection([]);
             return;
         }
-        if (!canvasRef.current || !page) return;
+        if (!page) return;
         // La caja nueva se enfoca al montarse, pero DESPUÉS el navegador hace lo
         // suyo con la pulsación —llevar el foco a lo pinchado— y se lo quitaba:
         // se escribía y no aparecía nada.
         e.preventDefault();
 
-        const bounds = canvasRef.current.getBoundingClientRect();
-        const x = (e.clientX - bounds.left) / bounds.width;
-        const y = (e.clientY - bounds.top) / bounds.height;
+        const { x, y } = pointAt(e);
         // La letra del texto nuevo: la del CUERPO del documento, la que más
         // letras lleva. El primer texto de la página suele ser el título, y
         // copiarlo hacía que cualquier anotación naciera a 20 puntos.
@@ -650,6 +1323,7 @@ export const EditTool: React.FC<EditToolProps> = ({
             && `${i.fontLabel || i.font}|${i.size}` === body);
         const size = reference?.size ?? 11;
 
+        record();
         newCount.current += 1;
         const id = `new${newCount.current}`;
         setItems(prev => [...prev, {
@@ -662,24 +1336,46 @@ export const EditTool: React.FC<EditToolProps> = ({
             color: '#000000', bold: false, italic: false,
             isNew: true, dirty: true, moved: true,
         }]);
-        setSelectedId(id);
+        setSelection([id]);
         setEditingId(id);
         setCaret(null);
         setAdding(false);
     };
 
-    const restore = (item: ItemDraft) => {
+    /**
+     * Una imagen nueva sobre la página: a su tamaño real si es pequeña, o a un
+     * tercio del ancho, centrada donde se soltó (o en la página).
+     */
+    const addImage = async (file: File, at?: { x: number; y: number }) => {
+        if (!page || !file.type.startsWith('image/')) return;
+        const dataUrl = await readImage(file);
+        const natural = await naturalSize(dataUrl);
+        // El motor la lee de un fichero; si no se puede dejar en el temporal,
+        // también la acepta incrustada.
+        let src = dataUrl;
+        try {
+            const path = await window.api?.saveTempImage?.(dataUrl, 'imagen');
+            if (path) src = path;
+        } catch { /* va incrustada */ }
+
+        const widthPt = Math.min(page.width / 3, natural.w * 0.75);
+        const w = widthPt / page.width;
+        const h = (widthPt * natural.h / natural.w) / page.height;
+        const x0 = clamp((at?.x ?? 0.5) - w / 2, 0, Math.max(0, 1 - w));
+        const y0 = clamp((at?.y ?? 0.4) - h / 2, 0, Math.max(0, 1 - h));
+
+        record();
+        newCount.current += 1;
+        const id = `new${newCount.current}`;
+        setItems(prev => [...prev, {
+            id, kind: 'image', page: page.index, order: -1,
+            x0, y0, x1: x0 + w, y1: y0 + h,
+            thumb: dataUrl, src,
+            isNew: true, dirty: true, moved: true,
+        }]);
+        setSelection([id]);
         setEditingId(null);
-        if (item.isNew) {
-            setItems(prev => prev.filter(i => i.id !== item.id));
-            setSelectedId(null);
-            return;
-        }
-        const source = page?.items.find(i => i.id === item.id);
-        if (!source) return;
-        setItems(prev => prev.map(i => i.id === item.id
-            ? { ...source, origin: { x0: source.x0, y0: source.y0, x1: source.x1, y1: source.y1 } }
-            : i));
+        setAdding(false);
     };
 
     // --------------------------------------------------------------- aplicar
@@ -688,6 +1384,13 @@ export const EditTool: React.FC<EditToolProps> = ({
         const ops = changed.map(item => {
             const rect = rectOf(item);
             if (item.kind === 'image') {
+                if (item.isNew) {
+                    // Añadida aquí (`src`) o copiada de otra (`xref`).
+                    return {
+                        kind: 'newimage', page: page.index, rect,
+                        src: item.src, xref: item.xref, delete: !!item.deleted,
+                    };
+                }
                 return {
                     kind: 'image', page: page.index, xref: item.xref,
                     origRect: originOf(item), rect, delete: !!item.deleted,
@@ -789,6 +1492,116 @@ export const EditTool: React.FC<EditToolProps> = ({
             .map(note => note.font.replace(/^[A-Z]{6}\+/, '').split(/[-,]/)[0])
     )];
 
+    const multi = selection.length > 1;
+    const live = picked.filter(i => !i.deleted);
+    const allDeleted = picked.length > 0 && picked.every(i => i.deleted);
+
+    const toolButton = (active: boolean) => clsx("p-2 rounded-lg transition-colors",
+        active ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100");
+
+    /** Letra, tamaño, color, negrita y cursiva: para uno o para varios. */
+    const fontControls = (style: Partial<TextRun>, many: boolean) => (
+        <>
+            <select
+                value={style.fontLabel ?? ''}
+                onChange={(e) => {
+                    const family = fonts.find(f => f.name === e.target.value);
+                    if (!family) return;
+                    const change = { font: family.key, fontLabel: family.name };
+                    if (many) formatAll(change);
+                    else format(change);
+                }}
+                className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 max-w-[150px] focus:border-sky-400 focus:outline-none"
+                title="Fuente"
+            >
+                {!fonts.some(f => f.name === style.fontLabel) && (
+                    <option value={style.fontLabel ?? ''}>
+                        {style.fontLabel ?? '(varias)'}
+                    </option>
+                )}
+                {fonts.map(f => <option key={f.key} value={f.name}>{f.name}</option>)}
+            </select>
+
+            <input
+                type="number" min={3} max={200} step={0.5}
+                value={style.size ?? ''}
+                placeholder="—"
+                onChange={(e) => {
+                    const size = Number(e.target.value);
+                    if (many) resizeAll(size);
+                    else if (selected) resize(selected, size);
+                }}
+                className="w-14 text-xs border border-slate-200 rounded-lg px-2 py-1.5 focus:border-sky-400 focus:outline-none"
+                title="Tamaño"
+            />
+
+            <input
+                type="color"
+                value={style.color ?? '#000000'}
+                onChange={(e) => (many
+                    ? formatAll({ color: e.target.value }, 'color')
+                    : format({ color: e.target.value }, 'color'))}
+                className="w-8 h-8 rounded-lg border border-slate-200 cursor-pointer"
+                title="Color"
+            />
+
+            <button
+                // Sin esto, pulsar el botón se lleva el foco y con él
+                // la selección, que es justo lo que hay que cambiar.
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => (many ? formatAll({ bold: !style.bold }) : format({ bold: !style.bold }))}
+                className={toolButton(!!style.bold)}
+                title="Negrita"
+            >
+                <Bold className="w-4 h-4" />
+            </button>
+            <button
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => (many ? formatAll({ italic: !style.italic }) : format({ italic: !style.italic }))}
+                className={toolButton(!!style.italic)}
+                title="Cursiva"
+            >
+                <Italic className="w-4 h-4" />
+            </button>
+        </>
+    );
+
+    const alignControls = (value: number | null) => (
+        <div className="flex items-center gap-0.5 pl-1 border-l border-slate-100">
+            {[
+                { value: 0, icon: <AlignLeft className="w-4 h-4" />, label: 'Texto a la izquierda' },
+                { value: 1, icon: <AlignCenter className="w-4 h-4" />, label: 'Texto centrado' },
+                { value: 2, icon: <AlignRight className="w-4 h-4" />, label: 'Texto a la derecha' },
+            ].map(option => (
+                <button
+                    key={option.value}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => alignText(option.value)}
+                    className={toolButton(value === option.value)}
+                    title={option.label}
+                >
+                    {option.icon}
+                </button>
+            ))}
+        </div>
+    );
+
+    const menuEntries: ({ label: string; icon: JSX.Element; keys?: string; run: () => void; disabled?: boolean } | null)[] = [
+        ...(selected?.kind === 'text' && !selected.deleted ? [
+            { label: 'Editar texto', icon: <Type className="w-3.5 h-3.5" />, keys: 'Intro', run: () => beginEdit(selected.id, null) },
+            null,
+        ] : []),
+        { label: 'Cortar', icon: <Scissors className="w-3.5 h-3.5" />, keys: 'Ctrl+X', run: cut, disabled: !live.length },
+        { label: 'Copiar', icon: <Copy className="w-3.5 h-3.5" />, keys: 'Ctrl+C', run: copy, disabled: !live.length },
+        { label: 'Pegar aquí', icon: <ClipboardPaste className="w-3.5 h-3.5" />, keys: 'Ctrl+V', run: () => paste(menu?.at), disabled: !clip.current?.length },
+        { label: 'Duplicar', icon: <CopyPlus className="w-3.5 h-3.5" />, keys: 'Ctrl+D', run: duplicate, disabled: !live.length },
+        null,
+        { label: 'Eliminar', icon: <Trash2 className="w-3.5 h-3.5" />, keys: 'Supr', run: removeSelected, disabled: !picked.length },
+        { label: 'Dejar como estaba', icon: <Undo2 className="w-3.5 h-3.5" />, run: restoreSelected, disabled: !picked.some(i => i.dirty) },
+        null,
+        { label: 'Seleccionar todo', icon: <BoxSelect className="w-3.5 h-3.5" />, keys: 'Ctrl+A', run: selectAll },
+    ];
+
     return (
         <div>
             {/* barra de herramientas
@@ -797,7 +1610,7 @@ export const EditTool: React.FC<EditToolProps> = ({
                 crecía y empujaba la página justo cuando se iba a pinchar en
                 ella. Por lo mismo el aviso de «sin aplicar» vive aquí dentro y
                 no encima de la página. */}
-            <div className="mb-4 bg-white border border-slate-200 rounded-2xl sticky -top-6 z-20 shadow-sm">
+            <div className="mb-2 bg-white border border-slate-200 rounded-2xl sticky -top-6 z-20 shadow-sm">
                 <div className="flex items-center gap-2 p-2">
                     <div className="flex items-center gap-1 pr-2 border-r border-slate-100">
                         <button
@@ -807,7 +1620,7 @@ export const EditTool: React.FC<EditToolProps> = ({
                         >
                             <ChevronLeft className="w-4 h-4" />
                         </button>
-                        <span className="text-xs font-semibold text-slate-600 w-20 text-center">
+                        <span className="text-xs font-semibold text-slate-600 w-16 text-center">
                             Pág. {pageIndex + 1} / {pageCount}
                         </span>
                         <button
@@ -820,26 +1633,78 @@ export const EditTool: React.FC<EditToolProps> = ({
                     </div>
 
                     <button
-                        onClick={() => { setAdding(a => !a); setSelectedId(null); setEditingId(null); }}
+                        onClick={() => { setAdding(a => !a); setSelection([]); setEditingId(null); }}
                         className={clsx(
                             "flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg transition-colors",
                             adding ? "bg-sky-600 text-white" : "text-sky-700 bg-sky-50 hover:bg-sky-100"
                         )}
+                        title="Añadir un cuadro de texto: haz clic donde quieras que empiece"
                     >
                         {adding ? <MousePointer2 className="w-3.5 h-3.5" /> : <Type className="w-3.5 h-3.5" />}
-                        {adding ? 'Haz clic en la página' : 'Añadir texto'}
+                        {adding ? 'Haz clic en la página' : 'Texto'}
                     </button>
+                    <button
+                        onClick={() => fileRef.current?.click()}
+                        className="flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-lg text-violet-700 bg-violet-50 hover:bg-violet-100 transition-colors"
+                        title="Añadir una imagen (también puedes soltarla sobre la página)"
+                    >
+                        <ImagePlus className="w-3.5 h-3.5" /> Imagen
+                    </button>
+                    <input
+                        ref={fileRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
+                        className="hidden"
+                        onChange={(e) => {
+                            const [file] = Array.from(e.target.files ?? []);
+                            if (file) addImage(file);
+                            e.target.value = '';
+                        }}
+                    />
+
+                    <div className="flex items-center gap-0.5 pl-2 border-l border-slate-100">
+                        <button
+                            onClick={() => zoomBy(-1)}
+                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                            title="Alejar (Ctrl + rueda)"
+                        >
+                            <ZoomOut className="w-4 h-4" />
+                        </button>
+                        <button
+                            onClick={() => setZoom(null)}
+                            className={clsx("text-[11px] font-semibold w-12 py-1 rounded-lg tabular-nums",
+                                zoom === null ? "text-sky-700 bg-sky-50" : "text-slate-600 hover:bg-slate-100")}
+                            title="Ajustar al ancho"
+                        >
+                            {Math.round((zoom ?? fitZoom) * 100)} %
+                        </button>
+                        <button
+                            onClick={() => zoomBy(1)}
+                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                            title="Acercar (Ctrl + rueda)"
+                        >
+                            <ZoomIn className="w-4 h-4" />
+                        </button>
+                        <button
+                            onClick={() => setOutlines(v => !v)}
+                            className={clsx("p-1.5 rounded-lg transition-colors ml-1",
+                                outlines ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100")}
+                            title="Mostrar los contornos de todos los objetos editables"
+                        >
+                            <BoxSelect className="w-4 h-4" />
+                        </button>
+                    </div>
 
                     <div className="flex-1" />
 
                     {changed.length > 0 ? (
-                        <span className="text-[11px] text-amber-600 font-semibold hidden md:inline">
+                        <span className="text-[11px] text-amber-600 font-semibold hidden xl:inline">
                             Sin aplicar: no se pueden descargar todavía
                         </span>
                     ) : lastOutput && (
                         <button
                             onClick={() => onOpenOutput(lastOutput)}
-                            className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-bold text-slate-500 hover:bg-slate-100 transition-colors max-w-[220px]"
+                            className="hidden xl:flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-bold text-slate-500 hover:bg-slate-100 transition-colors max-w-[200px]"
                             title={lastOutput}
                         >
                             <FolderOpen className="w-3.5 h-3.5 shrink-0" />
@@ -901,70 +1766,67 @@ export const EditTool: React.FC<EditToolProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 px-2 py-1.5 border-t border-slate-100 min-h-[46px]">
-                    {selected && selected.kind === 'text' ? (
+                    {multi ? (
+                        <>
+                            <span className="text-[11px] font-bold text-sky-700 bg-sky-50 rounded-lg px-2 py-1.5 whitespace-nowrap">
+                                {selection.length} seleccionados
+                            </span>
+
+                            {/* Alinear y distribuir, como en «Alinear objetos» de Acrobat */}
+                            <div className="flex items-center gap-0.5 pl-1 border-l border-slate-100">
+                                {([
+                                    { how: 'left', icon: <AlignStartVertical className="w-4 h-4" />, label: 'Alinear a la izquierda' },
+                                    { how: 'hcenter', icon: <AlignCenterVertical className="w-4 h-4" />, label: 'Centrar en horizontal' },
+                                    { how: 'right', icon: <AlignEndVertical className="w-4 h-4" />, label: 'Alinear a la derecha' },
+                                    { how: 'top', icon: <AlignStartHorizontal className="w-4 h-4" />, label: 'Alinear arriba' },
+                                    { how: 'vcenter', icon: <AlignCenterHorizontal className="w-4 h-4" />, label: 'Centrar en vertical' },
+                                    { how: 'bottom', icon: <AlignEndHorizontal className="w-4 h-4" />, label: 'Alinear abajo' },
+                                ] as const).map(option => (
+                                    <button
+                                        key={option.how}
+                                        onClick={() => alignObjects(option.how)}
+                                        disabled={live.length < 2}
+                                        className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                        title={option.label}
+                                    >
+                                        {option.icon}
+                                    </button>
+                                ))}
+                                <button
+                                    onClick={() => distribute('x')}
+                                    disabled={live.length < 3}
+                                    className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                    title="Distribuir en horizontal (mismo hueco entre todos; hacen falta 3)"
+                                >
+                                    <AlignHorizontalDistributeCenter className="w-4 h-4" />
+                                </button>
+                                <button
+                                    onClick={() => distribute('y')}
+                                    disabled={live.length < 3}
+                                    className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                    title="Distribuir en vertical (mismo hueco entre todos; hacen falta 3)"
+                                >
+                                    <AlignVerticalDistributeCenter className="w-4 h-4" />
+                                </button>
+                            </div>
+
+                            {pickedTexts.length > 0 && (
+                                <div className="flex items-center gap-2 pl-1 border-l border-slate-100">
+                                    {fontControls(common, true)}
+                                    {alignControls(pickedTexts.every(i => (i.align ?? 0) === (pickedTexts[0].align ?? 0))
+                                        ? pickedTexts[0].align ?? 0 : null)}
+                                </div>
+                            )}
+                        </>
+                    ) : selected && selected.kind === 'text' ? (
                         <>
                             {/* Todo lo de aquí actúa sobre lo SELECCIONADO. Sin nada
                                 marcado, sobre el párrafo entero. */}
-                            <select
-                                value={shown.fontLabel ?? ''}
-                                onChange={(e) => {
-                                    const family = fonts.find(f => f.name === e.target.value);
-                                    if (family) format({ font: family.key, fontLabel: family.name });
-                                }}
-                                className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 max-w-[170px] focus:border-sky-400 focus:outline-none"
-                                title="Fuente"
-                            >
-                                {!fonts.some(f => f.name === shown.fontLabel) && (
-                                    <option value={shown.fontLabel ?? ''}>
-                                        {shown.fontLabel ?? '(varias)'}
-                                    </option>
-                                )}
-                                {fonts.map(f => <option key={f.key} value={f.name}>{f.name}</option>)}
-                            </select>
-
-                            <input
-                                type="number" min={3} max={200} step={0.5}
-                                value={shown.size ?? ''}
-                                placeholder="—"
-                                onChange={(e) => resize(selected, Number(e.target.value))}
-                                className="w-16 text-xs border border-slate-200 rounded-lg px-2 py-1.5 focus:border-sky-400 focus:outline-none"
-                                title="Tamaño"
-                            />
-
-                            <input
-                                type="color"
-                                value={shown.color ?? '#000000'}
-                                onChange={(e) => format({ color: e.target.value })}
-                                className="w-8 h-8 rounded-lg border border-slate-200 cursor-pointer"
-                                title="Color"
-                            />
-
-                            <button
-                                // Sin esto, pulsar el botón se lleva el foco y con él
-                                // la selección, que es justo lo que hay que cambiar.
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => format({ bold: !shown.bold })}
-                                className={clsx("p-2 rounded-lg transition-colors",
-                                    shown.bold ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100")}
-                                title="Negrita"
-                            >
-                                <Bold className="w-4 h-4" />
-                            </button>
-                            <button
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => format({ italic: !shown.italic })}
-                                className={clsx("p-2 rounded-lg transition-colors",
-                                    shown.italic ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100")}
-                                title="Cursiva"
-                            >
-                                <Italic className="w-4 h-4" />
-                            </button>
+                            {fontControls(shown, false)}
                             <button
                                 onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => script('super')}
-                                className={clsx("p-2 rounded-lg transition-colors",
-                                    (shown.rise ?? 0) > 0
-                                        ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100")}
+                                className={toolButton((shown.rise ?? 0) > 0)}
                                 title="Superíndice (el «2» de m²)"
                             >
                                 <Superscript className="w-4 h-4" />
@@ -972,33 +1834,13 @@ export const EditTool: React.FC<EditToolProps> = ({
                             <button
                                 onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => script('sub')}
-                                className={clsx("p-2 rounded-lg transition-colors",
-                                    (shown.rise ?? 0) < 0
-                                        ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100")}
+                                className={toolButton((shown.rise ?? 0) < 0)}
                                 title="Subíndice (la «w» de Uw)"
                             >
                                 <Subscript className="w-4 h-4" />
                             </button>
 
-                            <div className="flex items-center gap-0.5 pl-1 border-l border-slate-100">
-                                {[
-                                    { value: 0, icon: <AlignLeft className="w-4 h-4" />, label: 'Izquierda' },
-                                    { value: 1, icon: <AlignCenter className="w-4 h-4" />, label: 'Centrado' },
-                                    { value: 2, icon: <AlignRight className="w-4 h-4" />, label: 'Derecha' },
-                                ].map(option => (
-                                    <button
-                                        key={option.value}
-                                        onMouseDown={(e) => e.preventDefault()}
-                                        onClick={() => patch(selected.id, { align: option.value })}
-                                        className={clsx("p-2 rounded-lg transition-colors",
-                                            (selected.align ?? 0) === option.value
-                                                ? "bg-slate-800 text-white" : "text-slate-500 hover:bg-slate-100")}
-                                        title={option.label}
-                                    >
-                                        {option.icon}
-                                    </button>
-                                ))}
-                            </div>
+                            {alignControls(selected.align ?? 0)}
 
                             {(selected.text ?? '').includes('\n') && (
                                 <button
@@ -1014,25 +1856,33 @@ export const EditTool: React.FC<EditToolProps> = ({
                     ) : (
                         <span className="text-[11px] text-slate-400 px-2">
                             {selected
-                                ? 'Imagen: arrástrala para moverla y estírala por la esquina.'
-                                : 'Haz clic en un texto para escribir. La letra, el tamaño y el color se cambian aquí.'}
+                                ? 'Imagen: arrástrala para moverla y estírala por las esquinas (sin deformarse).'
+                                : 'Clic en un texto para escribir · arrastra sobre la página para seleccionar varios · Mayús+clic suma a la selección.'}
                         </span>
                     )}
 
                     <div className="flex-1" />
 
-                    {selected && (
+                    {picked.length > 0 && (
                         <>
                             <button
-                                onClick={() => { setEditingId(null); patch(selected.id, { deleted: !selected.deleted }); }}
+                                onClick={duplicate}
+                                disabled={!live.length}
+                                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                title="Duplicar (Ctrl+D)"
+                            >
+                                <CopyPlus className="w-4 h-4" />
+                            </button>
+                            <button
+                                onClick={toggleDelete}
                                 className={clsx("p-2 rounded-lg transition-colors",
-                                    selected.deleted ? "bg-red-500 text-white" : "text-red-500 hover:bg-red-50")}
-                                title="Eliminar del documento (Supr)"
+                                    allDeleted ? "bg-red-500 text-white" : "text-red-500 hover:bg-red-50")}
+                                title={allDeleted ? 'Recuperar' : 'Eliminar del documento (Supr)'}
                             >
                                 <Trash2 className="w-4 h-4" />
                             </button>
                             <button
-                                onClick={() => restore(selected)}
+                                onClick={restoreSelected}
                                 className="p-2 rounded-lg text-slate-500 hover:bg-slate-100"
                                 title="Dejarlo como estaba"
                             >
@@ -1044,7 +1894,7 @@ export const EditTool: React.FC<EditToolProps> = ({
             </div>
 
             {noInstalled.length > 0 && (
-                <div className="mb-4 text-sm text-sky-900 bg-sky-50 border border-sky-200 rounded-2xl px-4 py-3 flex gap-3">
+                <div className="mb-2 text-sm text-sky-900 bg-sky-50 border border-sky-200 rounded-2xl px-4 py-3 flex gap-3">
                     <Info className="w-5 h-5 shrink-0 mt-0.5" />
                     <div>
                         <p className="font-semibold">
@@ -1063,32 +1913,51 @@ export const EditTool: React.FC<EditToolProps> = ({
             )}
 
             {noText && (
-                <div className="mb-4 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex gap-3">
+                <div className="mb-2 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex gap-3">
                     <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
                     <div>
                         <p className="font-semibold">Esta página no tiene texto editable</p>
                         <p className="text-xs mt-0.5">
                             {page.rotation !== 0
                                 ? 'La página está girada. Ponla a 0° desde «Páginas» para poder editar su texto.'
-                                : 'Es una imagen (documento escaneado), así que no hay cajas de texto que modificar. Puedes mover sus imágenes o añadir texto nuevo encima.'}
+                                : 'Es una imagen (documento escaneado), así que no hay cajas de texto que modificar. Puedes mover sus imágenes o añadir texto e imágenes encima.'}
                         </p>
                     </div>
                 </div>
             )}
 
-            {/* lienzo */}
-            <div className="flex justify-center">
+            {/* lienzo. El escenario deja sitio alrededor para los tiradores y
+                la etiqueta «mover», y se desplaza en horizontal con zoom. */}
+            <div ref={stageRef} className="flex overflow-x-auto px-3 pt-7 pb-3">
                 <div
                     ref={canvasRef}
                     onPointerDown={onCanvasPointerDown}
                     onPointerMove={onPointerMove}
                     onPointerUp={endDrag}
                     onPointerCancel={endDrag}
+                    onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMenu({ x: e.clientX, y: e.clientY, at: pointAt(e) });
+                    }}
+                    onDragOver={(e) => {
+                        if (Array.from(e.dataTransfer.types).includes('Files')) e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                        e.preventDefault();
+                        const at = pointAt(e);
+                        Array.from(e.dataTransfer.files)
+                            .filter(f => f.type.startsWith('image/'))
+                            .forEach(f => addImage(f, at));
+                    }}
                     className={clsx(
-                        "relative bg-white shadow-2xl shadow-slate-300/50 w-full max-w-4xl",
+                        "relative bg-white shadow-2xl shadow-slate-300/50 mx-auto shrink-0 select-none",
+                        zoom === null && "w-full max-w-4xl",
                         adding && "cursor-crosshair"
                     )}
-                    style={{ aspectRatio: `${page.width} / ${page.height}` }}
+                    style={{
+                        aspectRatio: `${page.width} / ${page.height}`,
+                        ...(zoom !== null ? { width: `${page.width * PX_PER_PT * zoom}px` } : {}),
+                    }}
                 >
                     <img
                         src={page.preview}
@@ -1123,7 +1992,8 @@ export const EditTool: React.FC<EditToolProps> = ({
                     })}
 
                     {items.map(item => {
-                        const isSelected = item.id === selectedId;
+                        const isSelected = selection.includes(item.id);
+                        const isSingle = item.id === selectedId;
                         const isEditing = item.id === editingId;
                         const style: React.CSSProperties = {
                             left: `${item.x0 * 100}%`,
@@ -1131,12 +2001,30 @@ export const EditTool: React.FC<EditToolProps> = ({
                             width: `${(item.x1 - item.x0) * 100}%`,
                             height: `${(item.y1 - item.y0) * 100}%`,
                         };
+                        const openMenu = (e: React.MouseEvent) => {
+                            if (isEditing) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (!isSelected) setSelection([item.id]);
+                            setEditingId(null);
+                            setMenu({ x: e.clientX, y: e.clientY, at: pointAt(e) });
+                        };
 
                         if (item.deleted) {
                             return (
                                 <div
                                     key={item.id}
-                                    onPointerDown={(e) => { e.stopPropagation(); setSelectedId(item.id); }}
+                                    data-item={item.id}
+                                    onPointerDown={(e) => {
+                                        e.stopPropagation();
+                                        if (e.button !== 0) return;
+                                        const add = e.shiftKey || e.ctrlKey || e.metaKey;
+                                        setEditingId(null);
+                                        setSelection(sel => (add
+                                            ? (sel.includes(item.id) ? sel.filter(s => s !== item.id) : [...sel, item.id])
+                                            : [item.id]));
+                                    }}
+                                    onContextMenu={openMenu}
                                     className={clsx(
                                         "absolute border-2 border-dashed border-red-400 bg-red-50/40 cursor-pointer",
                                         isSelected && "ring-2 ring-red-300"
@@ -1150,9 +2038,15 @@ export const EditTool: React.FC<EditToolProps> = ({
                         return (
                             <div
                                 key={item.id}
+                                data-item={item.id}
                                 onPointerDown={(e) => {
                                     if (adding) return;
-                                    if (!isText) { startDrag(e, item.id, 'move'); return; }
+                                    if (e.button !== 0) { e.stopPropagation(); return; }
+                                    // El fondo de una página escaneada ocupa la página
+                                    // entera: pinchar en él empieza un recuadro de
+                                    // selección, salvo que ya esté seleccionado.
+                                    if (item.background && !isSelected
+                                        && !(e.shiftKey || e.ctrlKey || e.metaKey)) return;
                                     // Ya se está escribiendo dentro: manda el
                                     // cursor de texto, que ahí arrastrar es
                                     // seleccionar palabras.
@@ -1160,6 +2054,7 @@ export const EditTool: React.FC<EditToolProps> = ({
                                     // Clic o arrastre, se decide al soltar
                                     startDrag(e, item.id, 'move', true);
                                 }}
+                                onContextMenu={openMenu}
                                 className={clsx(
                                     "absolute rounded-[2px]",
                                     isText ? "cursor-text" : "cursor-move",
@@ -1169,8 +2064,9 @@ export const EditTool: React.FC<EditToolProps> = ({
                                         // del resto de la página.
                                         ? "ring-2 ring-sky-500 shadow-[0_0_0_5px_rgba(14,165,233,0.14)]"
                                         : isSelected
-                                            ? "ring-1 ring-sky-500"
-                                            : "hover:ring-1 hover:ring-sky-300 hover:bg-sky-50/20",
+                                            ? clsx("ring-1 ring-sky-500", multi && "bg-sky-400/10")
+                                            : clsx("hover:ring-1 hover:ring-sky-300 hover:bg-sky-50/20",
+                                                outlines && "outline-dashed outline-1 outline-slate-400/70"),
                                     !isEditing && "group"
                                 )}
                                 style={style}
@@ -1198,14 +2094,18 @@ export const EditTool: React.FC<EditToolProps> = ({
                                     </div>
                                 ) : null)}
 
-                                {item.kind === 'image' && item.moved && item.thumb && (
+                                {item.kind === 'image' && item.moved && (item.thumb ? (
                                     <img
                                         src={item.thumb}
                                         alt=""
                                         draggable={false}
                                         className="absolute inset-0 w-full h-full object-fill"
                                     />
-                                )}
+                                ) : (
+                                    <div className="absolute inset-0 flex items-center justify-center bg-violet-50/70 border border-dashed border-violet-300">
+                                        <ImageIcon className="w-5 h-5 text-violet-400" />
+                                    </div>
+                                ))}
 
                                 {item.kind === 'image' && !item.background && (
                                     <span className="absolute -top-2 -left-2 opacity-0 group-hover:opacity-100 bg-violet-500 text-white rounded-full p-0.5">
@@ -1218,7 +2118,7 @@ export const EditTool: React.FC<EditToolProps> = ({
                                     Los laterales son para el ancho: una franja de toda la
                                     altura, que se acierta sin apuntar, con su tirador en
                                     medio para que se vea que se puede estirar. */}
-                                {isSelected && isText && (
+                                {isSingle && isText && (
                                     <>
                                         {([
                                             { top: -FRAME, left: 0, right: 0, height: FRAME },
@@ -1257,16 +2157,48 @@ export const EditTool: React.FC<EditToolProps> = ({
                                     </>
                                 )}
 
-                                {isSelected && !isText && (
+                                {isSingle && !isText && (['nw', 'ne', 'sw', 'se'] as const).map(corner => (
                                     <span
-                                        onPointerDown={(e) => startDrag(e, item.id, 'corner')}
-                                        className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 bg-sky-500 border-2 border-white rounded-full cursor-nwse-resize shadow"
+                                        key={corner}
+                                        onPointerDown={(e) => startDrag(e, item.id, corner)}
+                                        className={clsx(
+                                            "absolute w-3 h-3 bg-white border-2 border-sky-500 rounded-sm shadow",
+                                            corner[0] === 'n' ? "-top-1.5" : "-bottom-1.5",
+                                            corner[1] === 'w' ? "-left-1.5" : "-right-1.5",
+                                            corner === 'nw' || corner === 'se' ? "cursor-nwse-resize" : "cursor-nesw-resize"
+                                        )}
                                         title="Cambiar el tamaño de la imagen"
                                     />
-                                )}
+                                ))}
                             </div>
                         );
                     })}
+
+                    {/* Guías de alineación mientras se arrastra */}
+                    {guides.map((guide, i) => {
+                        const from = Math.max(0, guide.from - 0.01);
+                        const to = Math.min(1, guide.to + 0.01);
+                        return (
+                            <div
+                                key={`guide-${i}`}
+                                className="absolute pointer-events-none bg-fuchsia-500 z-10"
+                                style={guide.axis === 'x'
+                                    ? { left: `${guide.at * 100}%`, top: `${from * 100}%`, height: `${(to - from) * 100}%`, width: 1, marginLeft: -0.5 }
+                                    : { top: `${guide.at * 100}%`, left: `${from * 100}%`, width: `${(to - from) * 100}%`, height: 1, marginTop: -0.5 }}
+                            />
+                        );
+                    })}
+
+                    {marquee && (
+                        <div
+                            className="absolute pointer-events-none border border-sky-500 bg-sky-500/10 z-10"
+                            style={{
+                                left: `${marquee.x0 * 100}%`, top: `${marquee.y0 * 100}%`,
+                                width: `${(marquee.x1 - marquee.x0) * 100}%`,
+                                height: `${(marquee.y1 - marquee.y0) * 100}%`,
+                            }}
+                        />
+                    )}
 
                     {loading && (
                         <div className="absolute inset-0 bg-white/70 flex items-center justify-center">
@@ -1276,11 +2208,39 @@ export const EditTool: React.FC<EditToolProps> = ({
                 </div>
             </div>
 
-            <p className="text-center text-[11px] text-slate-400 mt-4 flex items-center justify-center gap-4">
+            {menu && (
+                <div
+                    ref={menuRef}
+                    className="fixed z-50 min-w-[210px] bg-white border border-slate-200 rounded-xl shadow-xl py-1 text-xs"
+                    style={{
+                        left: Math.min(menu.x, window.innerWidth - 230),
+                        top: Math.min(menu.y, window.innerHeight - 320),
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                >
+                    {menuEntries.map((entry, i) => (entry === null ? (
+                        <div key={`sep-${i}`} className="my-1 border-t border-slate-100" />
+                    ) : (
+                        <button
+                            key={entry.label}
+                            disabled={entry.disabled}
+                            onClick={() => { setMenu(null); entry.run(); }}
+                            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-slate-700 hover:bg-sky-50 disabled:text-slate-300 disabled:hover:bg-transparent"
+                        >
+                            <span className="text-slate-400">{entry.icon}</span>
+                            <span className="flex-1">{entry.label}</span>
+                            {entry.keys && <span className="text-[10px] text-slate-400">{entry.keys}</span>}
+                        </button>
+                    )))}
+                </div>
+            )}
+
+            <p className="text-center text-[11px] text-slate-400 mt-2 flex items-center justify-center gap-x-4 gap-y-1 flex-wrap">
                 <span className="flex items-center gap-1"><Type className="w-3 h-3" /> clic sobre el texto para escribir</span>
-                <span className="flex items-center gap-1"><Move className="w-3 h-3" /> arrástralo para moverlo de sitio</span>
+                <span className="flex items-center gap-1"><BoxSelect className="w-3 h-3" /> arrastra en vacío o Mayús+clic para elegir varios</span>
+                <span className="flex items-center gap-1"><Move className="w-3 h-3" /> al mover salen guías de alineación (Alt las desactiva)</span>
                 <span className="flex items-center gap-1"><MoveHorizontal className="w-3 h-3" /> los laterales cambian el ancho</span>
-                <span className="flex items-center gap-1"><X className="w-3 h-3" /> Esc o Ctrl+Intro para terminar · Supr borra la caja</span>
+                <span className="flex items-center gap-1"><X className="w-3 h-3" /> Esc termina · Supr borra · Ctrl+C/V/D copiar, pegar, duplicar · Ctrl+Z deshacer</span>
             </p>
         </div>
     );

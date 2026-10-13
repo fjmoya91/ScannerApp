@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
     PenTool, Check, Loader2, ChevronLeft, ChevronRight, CreditCard, Upload,
-    Pencil, AlertTriangle, Plus, ScanLine, FolderOpen, X, Smartphone,
+    Pencil, AlertTriangle, Plus, ScanLine, FolderOpen, X, Smartphone, ShieldCheck,
 } from 'lucide-react';
 import clsx from 'clsx';
-import { DocPage } from '../types';
+import { Box, CertificateChoice, CertificateInfo, DocPage } from '../types';
+import {
+    CertBoxLayer, DigitalSignPanel, DigitalOptions, DEFAULT_DIGITAL, rememberedDigital,
+} from './DigitalSign';
 import { SignaturePad } from './SignaturePad';
 import { PhoneSignModal } from './PhoneSignModal';
 import { SignaturePlacement, Placement } from './SignaturePlacement';
@@ -24,12 +27,33 @@ interface SignToolProps {
     onDni: (front: string | null, back: string | null) => void;
     onScan: () => void;
     onOpenOutput: (path: string) => void;
+    /** Firma con certificado: lo que el motor dijo del último .pfx abierto. */
+    certInfo: (CertificateInfo & { error?: undefined }) | { error: string } | null;
+    onCheckCertificate: (cert: CertificateChoice) => void;
+    onDigitalSign: (spec: {
+        cert: CertificateChoice; page: number; rect: number[] | null;
+        reason: string; location: string;
+        appearance: { name: boolean; details: boolean; image: string | null };
+        lock: boolean; timestamp: boolean;
+    }) => void;
+    /** El último documento firmado con certificado. */
+    signedOutput: { path: string; signer?: string } | null;
 }
 
 export const SignTool: React.FC<SignToolProps> = ({
     pages, pageIndex, preview, loading, busy, onPageChange, stamped, lastOutput,
     onStamp, onDni, onScan, onOpenOutput,
+    certInfo, onCheckCertificate, onDigitalSign, signedOutput,
 }) => {
+    // A mano (estampar un trazo) o con certificado (sellar el PDF, como
+    // «Firmar con certificado» de Acrobat). La firma manuscrita cargada sirve
+    // para las dos: con certificado puede ir dentro del sello.
+    const [mode, setMode] = useState<'hand' | 'cert'>('hand');
+    const [digital, setDigital] = useState<DigitalOptions>(() => {
+        const { thumbprint: _ignored, ...kept } = rememberedDigital();
+        return { ...DEFAULT_DIGITAL, ...kept, cert: null, signer: null };
+    });
+    const [certBox, setCertBox] = useState<Box | null>(null);
     const [signature, setSignature] = useState<string | null>(null);
     const [signatureUrl, setSignatureUrl] = useState<string | null>(null);
     const [drawn, setDrawn] = useState<ExtractedInk | null>(null);
@@ -225,6 +249,26 @@ export const SignTool: React.FC<SignToolProps> = ({
 
     const name = (path: string | null) => path ? path.split(/[\\/]/).pop() : null;
 
+    const signDigitally = () => {
+        if (!digital.cert || !page) return;
+        if (!digital.invisible && !certBox) return;
+        onDigitalSign({
+            cert: digital.cert,
+            page: page.index,
+            rect: digital.invisible || !certBox
+                ? null : [certBox.x0, certBox.y0, certBox.x1, certBox.y1],
+            reason: digital.reason.trim(),
+            location: digital.location.trim(),
+            appearance: {
+                name: digital.showName,
+                details: digital.showDetails,
+                image: digital.useImage && signature ? signature : null,
+            },
+            lock: digital.lock,
+            timestamp: digital.timestamp,
+        });
+    };
+
     return (
         <div className="grid lg:grid-cols-[1fr_320px] gap-6">
             {/* page */}
@@ -252,10 +296,10 @@ export const SignTool: React.FC<SignToolProps> = ({
                 <div className="flex justify-center">
                     <div
                         ref={canvasRef}
-                        onClick={place}
+                        onClick={mode === 'hand' ? place : undefined}
                         className={clsx(
                             "relative bg-white shadow-2xl shadow-slate-300/50 w-full max-w-2xl select-none",
-                            signatureUrl ? "cursor-crosshair" : "cursor-not-allowed"
+                            mode === 'cert' || signatureUrl ? "cursor-crosshair" : "cursor-not-allowed"
                         )}
                         style={{ aspectRatio: page ? `${page.width} / ${page.height}` : '1 / 1.414' }}
                     >
@@ -268,7 +312,17 @@ export const SignTool: React.FC<SignToolProps> = ({
                             />
                         )}
 
-                        {signatureUrl && placement && (
+                        {mode === 'cert' && !digital.invisible && (
+                            <CertBoxLayer
+                                value={certBox}
+                                onChange={setCertBox}
+                                pageAspect={page ? page.width / page.height : 0.707}
+                                options={digital}
+                                image={digital.useImage ? signatureUrl : null}
+                            />
+                        )}
+
+                        {mode === 'hand' && signatureUrl && placement && (
                             <SignaturePlacement
                                 src={signatureUrl}
                                 aspect={aspect}
@@ -297,7 +351,12 @@ export const SignTool: React.FC<SignToolProps> = ({
                 </div>
 
                 <p className="text-center text-[11px] text-slate-400 mt-3">
-                    {!signatureUrl
+                    {mode === 'cert' ? (digital.invisible
+                        ? 'Firma invisible: el certificado sella el documento entero sin dibujar nada en la página.'
+                        : certBox
+                            ? 'Arrastra el recuadro para moverlo y la esquina para cambiar el tamaño. Puedes dibujar otro encima.'
+                            : 'Arrastra sobre la página para crear el área de la firma, o haz clic para ponerla de un tamaño normal.')
+                    : !signatureUrl
                         ? 'Dibuja tu firma a mano o carga una imagen (PNG o JPG).'
                         : placement
                             ? 'Arrástrala para moverla, las esquinas para el tamaño y el tirador de arriba para girarla.'
@@ -307,6 +366,36 @@ export const SignTool: React.FC<SignToolProps> = ({
 
             {/* controls */}
             <div className="space-y-5">
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-2xl">
+                    {([
+                        { id: 'hand', label: 'A mano', icon: <Pencil className="w-3.5 h-3.5" /> },
+                        { id: 'cert', label: 'Certificado digital', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+                    ] as const).map(tab => (
+                        <button
+                            key={tab.id}
+                            onClick={() => setMode(tab.id)}
+                            className={clsx("flex items-center justify-center gap-1.5 text-xs font-bold py-2 rounded-xl transition-colors",
+                                mode === tab.id ? "bg-white text-indigo-700 shadow-sm" : "text-slate-500 hover:text-slate-700")}
+                        >
+                            {tab.icon} {tab.label}
+                        </button>
+                    ))}
+                </div>
+
+                {mode === 'cert' ? (
+                    <DigitalSignPanel
+                        busy={busy}
+                        options={digital}
+                        onChange={(change) => setDigital(current => ({ ...current, ...change }))}
+                        placed={!!certBox}
+                        hasImage={!!signatureUrl}
+                        certInfo={certInfo}
+                        onCheck={onCheckCertificate}
+                        onSign={signDigitally}
+                        signed={signedOutput}
+                        onOpenOutput={onOpenOutput}
+                    />
+                ) : (<>
                 <div>
                     <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">Firma</h3>
 
@@ -485,6 +574,7 @@ export const SignTool: React.FC<SignToolProps> = ({
                         Añadir página de DNI
                     </button>
                 </div>
+                </>)}
 
                 <div className="pt-4 border-t border-slate-100">
                     <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-2 flex items-center gap-1.5">

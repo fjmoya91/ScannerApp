@@ -359,6 +359,15 @@ function runEngine(command: 'doc' | 'edit', spec: any, outputFile: string | null
     // hay que cerrarlo o la cola se queda atascada para siempre.
     if (!win) { onDone(-1); return }
 
+    // La contraseña de un certificado .pfx NO va al fichero de la orden, que
+    // queda en el disco aunque sea un momento: viaja en el entorno del motor.
+    let secret: string | null = null
+    if (spec?.cert && typeof spec.cert.password === 'string') {
+        secret = spec.cert.password
+        spec = { ...spec, cert: { ...spec.cert } }
+        delete spec.cert.password
+    }
+
     const specDir = mkdtempSync(join(tmpdir(), 'scannerapp-spec-'))
     const specPath = join(specDir, 'spec.json')
     writeFileSync(specPath, JSON.stringify(spec), 'utf-8')
@@ -370,7 +379,7 @@ function runEngine(command: 'doc' | 'edit', spec: any, outputFile: string | null
 
     running = spec.op
     const gen = generation
-    launchEngine(args, spec.op, (code) => {
+    launchEngine(args, spec.op, secret, (code) => {
         try { rmSync(specDir, { recursive: true, force: true }) } catch { /* best effort */ }
         // Motor de una sesión ya cerrada: no puede tocar el estado de la nueva.
         if (gen !== generation) return
@@ -389,11 +398,14 @@ function enginePath() {
         : join(__dirname, '../', 'engine', 'app.py')
 }
 
-function launchEngine(cliArgs: string[], op: string, onClose: (code: number) => void) {
+function launchEngine(cliArgs: string[], op: string, secret: string | null,
+    onClose: (code: number) => void) {
     const finalArgs = [enginePath(), ...cliArgs]
     console.log('Launching engine:', op, finalArgs)
 
-    const python = spawn('python', finalArgs, { windowsHide: true })
+    const env = secret === null ? process.env
+        : { ...process.env, SCANNERAPP_CERT_PASSWORD: secret }
+    const python = spawn('python', finalArgs, { windowsHide: true, env })
     child = python
 
     // `error` y `close` pueden llegar los DOS (Node emite ambos si el proceso no
@@ -477,13 +489,15 @@ ipcMain.handle('select-save-file', async (_e, { defaultName }: { defaultName: st
     return result.canceled ? null : (result.filePath ?? null)
 })
 
-ipcMain.handle('select-files', async (_e, { images }: { images?: boolean } = {}) => {
+ipcMain.handle('select-files', async (_e, { images, certificate }: { images?: boolean; certificate?: boolean } = {}) => {
     if (!win) return []
-    const filters = images
-        ? [{ name: 'Imágenes', extensions: ['png', 'jpg', 'jpeg'] }]
-        : [{ name: 'Documentos', extensions: ['pdf', 'docx', 'jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff'] }]
+    const filters = certificate
+        ? [{ name: 'Certificado digital', extensions: ['pfx', 'p12'] }]
+        : images
+            ? [{ name: 'Imágenes', extensions: ['png', 'jpg', 'jpeg'] }]
+            : [{ name: 'Documentos', extensions: ['pdf', 'docx', 'jpg', 'jpeg', 'png', 'bmp', 'tif', 'tiff'] }]
     const result = await dialog.showOpenDialog(win, {
-        properties: ['openFile', 'multiSelections'],
+        properties: certificate ? ['openFile'] : ['openFile', 'multiSelections'],
         filters,
     })
     return result.canceled ? [] : result.filePaths
@@ -502,6 +516,63 @@ ipcMain.handle('show-in-folder', async (_e, { targetPath }: { targetPath: string
 })
 
 ipcMain.handle('base-name', (_e, { path }: { path: string }) => basename(path))
+
+// ------------------------------------------------- certificados de Windows
+//
+// Los mismos que ofrece Acrobat al «Firmar con certificado»: los personales
+// del usuario que tienen clave privada. Sólo se LEEN; la firma la hace el
+// motor pidiéndosela a Windows, así que la clave no sale nunca del almacén
+// (ni de la tarjeta, si es un DNIe).
+
+const LIST_CERTIFICATES = String.raw`
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$now = Get-Date
+$flags = [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]
+$simple = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName
+$mail = [System.Security.Cryptography.X509Certificates.X509NameType]::EmailName
+$out = @(Get-ChildItem 'Cert:\CurrentUser\My' | Where-Object { $_.HasPrivateKey } | ForEach-Object {
+    $ku = $_.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension] } | Select-Object -First 1
+    $canSign = (-not $ku) -or (($ku.KeyUsages -band ($flags::DigitalSignature -bor $flags::NonRepudiation)) -ne 0)
+    [pscustomobject]@{
+        thumbprint = $_.Thumbprint
+        name = $_.GetNameInfo($simple, $false)
+        issuer = $_.GetNameInfo($simple, $true)
+        email = $_.GetNameInfo($mail, $false)
+        notBefore = $_.NotBefore.ToString('o')
+        notAfter = $_.NotAfter.ToString('o')
+        expired = ($_.NotAfter -lt $now)
+        canSign = [bool]$canSign
+    }
+})
+ConvertTo-Json -InputObject $out -Compress
+`
+
+/** Los que pone Windows para el inicio de sesión o el móvil: no son para firmar. */
+const NOT_PERSONAL = /MS-Organization|login\.windows\.net|Microsoft Intune|Windows Azure|P2P/i
+
+ipcMain.handle('list-certificates', () => new Promise((resolveList) => {
+    const exe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    // Codificado, para que ni las comillas ni los acentos pasen por la línea de órdenes
+    const encoded = Buffer.from(LIST_CERTIFICATES, 'utf16le').toString('base64')
+    const ps = spawn(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        { windowsHide: true })
+    let out = ''
+    ps.stdout.on('data', (data) => { out += data.toString('utf-8') })
+    ps.on('error', () => resolveList([]))
+    ps.on('close', () => {
+        try {
+            const list = JSON.parse(out.trim() || '[]')
+            resolveList((Array.isArray(list) ? list : [list])
+                .filter((c: any) => c && c.canSign && !NOT_PERSONAL.test(`${c.issuer} ${c.name}`))
+                // Los vigentes primero, y entre ellos el que caduca más tarde
+                .sort((a: any, b: any) => (Number(a.expired) - Number(b.expired))
+                    || String(b.notAfter).localeCompare(String(a.notAfter))))
+        } catch {
+            resolveList([])
+        }
+    })
+}))
 
 // ------------------------------------------------------- firmar desde el móvil
 

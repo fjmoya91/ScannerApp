@@ -766,6 +766,32 @@ class EditorEngine:
         return fitz.Rect(x0 * page.rect.width, y0 * page.rect.height,
                          x1 * page.rect.width, y1 * page.rect.height)
 
+    @staticmethod
+    def _new_image_bytes(doc, op):
+        """What an added image is made of: a file, a data URL, or a copy of one
+        already in the page (by xref) when the user duplicated it."""
+        src = op.get("src")
+        if src:
+            if src.startswith("data:"):
+                return base64.b64decode(src.split(",", 1)[1])
+            with open(src, "rb") as fh:
+                return fh.read()
+        xref = int(op.get("xref") or 0)
+        if not xref:
+            return None
+        info = doc.extract_image(xref) or {}
+        # With its transparency: extract_image() hands back the colour data
+        # alone, and a logo copied that way comes out on a black square.
+        if info.get("smask"):
+            try:
+                pix = fitz.Pixmap(doc, xref)
+                if pix.alpha:
+                    pix = fitz.Pixmap(pix, 0)
+                return fitz.Pixmap(pix, fitz.Pixmap(doc, info["smask"])).tobytes("png")
+            except Exception:
+                pass
+        return info.get("image")
+
     def apply(self, source, ops, output_file):
         _progress("Preparando cambios...", 8)
 
@@ -786,9 +812,17 @@ class EditorEngine:
                     continue
                 page = doc[page_index]
 
-                # 1. Keep a copy of every image we are about to move
+                # 1. Keep a copy of every image we are about to move (or copy:
+                # a duplicated image travels as the xref of its original)
                 image_payloads = {}
                 for op in page_ops:
+                    # Read now, before any redaction below can touch the image
+                    # that is being copied.
+                    if op.get("kind") == "newimage" and not op.get("delete"):
+                        try:
+                            op["_stream"] = self._new_image_bytes(doc, op)
+                        except Exception as exc:
+                            warnings.append(f"No se pudo leer una imagen añadida: {exc}")
                     if op.get("kind") == "image" and not op.get("delete"):
                         xref = int(op.get("xref", 0))
                         if xref:
@@ -841,7 +875,19 @@ class EditorEngine:
 
                 # 3. Draw the new content
                 for op in page_ops:
-                    if op.get("kind") == "image":
+                    if op.get("kind") == "newimage":
+                        if not op.get("delete"):
+                            try:
+                                stream = op.get("_stream")
+                                if stream:
+                                    page.insert_image(self._rect(page, op.get("rect")),
+                                                      stream=stream, overlay=True,
+                                                      keep_proportion=True)
+                                else:
+                                    warnings.append("No se encontró una de las imágenes añadidas.")
+                            except Exception as exc:
+                                warnings.append(f"No se pudo añadir una imagen: {exc}")
+                    elif op.get("kind") == "image":
                         if not op.get("delete"):
                             payload = image_payloads.get(int(op.get("xref", 0)))
                             if payload:

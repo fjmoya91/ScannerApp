@@ -3,7 +3,7 @@ import { PenTool } from 'lucide-react';
 import { SignaturePad } from '../components/SignaturePad';
 import { SignTool } from '../components/SignTool';
 import { ExtractedInk } from '../lib/ink';
-import { DocPage } from '../types';
+import { CertificateInfo, DocPage } from '../types';
 
 /**
  * Banco de pruebas de la firma a mano, sólo en desarrollo (`?pad` en la URL).
@@ -33,8 +33,14 @@ const FAKE_PAGES: DocPage[] = [{ index: 0, width: 595, height: 842, rotation: 0,
  */
 if (!window.api) {
     (window as any).api = {
-        selectFiles: async () => [],
+        // Elegir certificado devuelve uno de mentira; imágenes, nada.
+        selectFiles: async (o?: { certificate?: boolean }) => (o?.certificate ? ['C:/certs/mi_certificado.p12'] : []),
         confirmDiscard: async () => true,
+        // Sin Electron no hay almacén de certificados: dos de mentira, uno caducado.
+        listCertificates: async () => [
+            { thumbprint: 'AAA', name: 'GARCÍA LÓPEZ MARÍA - 12345678Z', issuer: 'AC FNMT Usuarios', notBefore: '2025-01-01', notAfter: '2029-03-01', expired: false },
+            { thumbprint: 'BBB', name: 'EMPRESA EJEMPLO SL (R: B12345678)', issuer: 'AC Representación', notBefore: '2023-01-01', notAfter: '2025-03-01', expired: true },
+        ],
         // El servidor de firma por móvil sólo existe dentro de Electron.
         onPhoneSignature: () => { },
         offPhoneSignature: () => { },
@@ -61,6 +67,8 @@ const PadPlayground: React.FC = () => {
     // estampado y ACUMULA las firmas sobre una página. Sin pintarlas, estampar
     // parecía no hacer nada y se leía como un fallo.
     const [stamps, setStamps] = useState<Stamp[]>([]);
+    const [certInfo, setCertInfo] = useState<CertificateInfo | { error: string } | null>(null);
+    const [signed, setSigned] = useState<{ path: string; signer?: string } | null>(null);
 
     return (
         <div className="min-h-screen bg-slate-100 p-8">
@@ -129,6 +137,23 @@ const PadPlayground: React.FC = () => {
                             onDni={() => { }}
                             onScan={() => console.log('[simulado] descargar escaneado')}
                             onOpenOutput={() => { }}
+                            certInfo={certInfo}
+                            onCheckCertificate={(cert) => {
+                                setCertInfo(null);
+                                // Contraseña «prueba» = bien; cualquier otra, la del motor
+                                window.setTimeout(() => setCertInfo(cert.kind === 'pfx' && cert.password !== 'prueba'
+                                    ? { error: 'La contraseña del certificado no es correcta.' }
+                                    : {
+                                        name: 'PRUEBA FIRMA ÑÚÑEZ - 00000000T', issuer: 'AC PRUEBAS',
+                                        notBefore: '2026-01-01T00:00:00', notAfter: '2028-01-01T00:00:00', expired: false,
+                                    }), 300);
+                            }}
+                            onDigitalSign={(spec) => {
+                                console.log('[simulado] digital-sign', JSON.stringify(spec));
+                                (window as any).__lastDigital = spec;
+                                window.setTimeout(() => setSigned({ path: 'C:/Users/x/contrato_firmado.pdf', signer: 'PRUEBA' }), 300);
+                            }}
+                            signedOutput={signed}
                         />
                     </div>
                     {stamps.length > 0 && (

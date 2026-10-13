@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import appLogo from './assets/app_logo.png';
 import { StartScreen } from './components/StartScreen';
 import { PagesTool } from './components/PagesTool';
-import { EditTool } from './components/EditTool';
+import { EditTool, EditHistory } from './components/EditTool';
 import { SignTool } from './components/SignTool';
 import { ExportTool } from './components/ExportTool';
 import { EraseTool } from './components/EraseTool';
 import {
-    DocInfo, EditorData, EngineEvent, EraseBatch, EraseBox, PagePreview, Progress, SessionState,
+    CertificateInfo, DocInfo, EditorData, EngineEvent, EraseBatch, EraseBox, PagePreview, Progress,
+    SessionState,
 } from './types';
 import {
     Files, Type, PenTool, Download, Undo2, Redo2, Plus, X, Loader2, AlertTriangle, Save, Eraser,
@@ -51,11 +52,19 @@ function App() {
     // lo necesita para soltar la firma colocada: a partir de ahí ya forma parte
     // del documento, y si no se soltara se vería dos veces.
     const [stamped, setStamped] = useState(0);
+    // Firma con certificado: lo que se sabe del .pfx que se abrió, y el último
+    // documento firmado (que es un fichero aparte, no una versión).
+    const [certInfo, setCertInfo] = useState<(CertificateInfo & { error?: undefined }) | { error: string } | null>(null);
+    const [signedOutput, setSignedOutput] = useState<{ path: string; signer?: string } | null>(null);
     // Zonas mandadas a borrar que el motor aún no ha devuelto, en el orden en
     // que se mandaron: la cola del proceso principal las atiende en ese orden,
     // así que cada aviso de «hecho» corresponde a la primera.
     const [pendingErase, setPendingErase] = useState<EraseBatch[]>([]);
     const eraseSeq = useRef(0);
+    // Lo que el editor tiene sin aplicar se deshace allí antes que en el
+    // documento: Ctrl+Z tras mover un texto devuelve el texto, no la versión.
+    const editHistoryRef = useRef<EditHistory | null>(null);
+    const [editHistory, setEditHistory] = useState({ canUndo: false, canRedo: false });
     const previewRef = useRef<PagePreview | null>(null);
     previewRef.current = preview;
 
@@ -125,8 +134,16 @@ function App() {
                     if (event.op !== 'erase') setProgress(null);
                     break;
 
+                case 'cert-info':
+                    setCertInfo(event.data);
+                    setProgress(null);
+                    break;
+
                 case 'complete':
                     setProgress(null);
+                    if (event.op === 'digital-sign') {
+                        setSignedOutput({ path: event.data.path, signer: event.data.signer });
+                    }
                     if (event.op === 'save-as' || event.op === 'export-images'
                         || event.op === 'export-scanned') {
                         setLastOutput(event.data.path);
@@ -139,6 +156,12 @@ function App() {
 
                 case 'error':
                     setProgress(null);
+                    // Una contraseña mal escrita se dice junto al certificado,
+                    // no en un aviso rojo arriba del todo.
+                    if (event.op === 'cert-info') {
+                        setCertInfo({ error: event.data?.message ?? 'No se pudo leer el certificado.' });
+                        break;
+                    }
                     setError(event.data?.message ?? 'Error desconocido');
                     // Lo que se pintó a la espera no llegó a borrarse.
                     if (event.op === 'erase') setPendingErase([]);
@@ -188,6 +211,7 @@ function App() {
         setError(null);
         setWarnings([]);
         setLastOutput(null);
+        setSignedOutput(null);
         showInfo(null);
         setPageIndex(0);
         setTool('pages');
@@ -219,7 +243,18 @@ function App() {
         setError(null);
     };
 
+    const localUndo = tool === 'edit' && editHistory.canUndo;
+    const localRedo = tool === 'edit' && editHistory.canRedo;
+
     const step = async (direction: number) => {
+        if (direction < 0 && localUndo && editHistoryRef.current) {
+            editHistoryRef.current.undo();
+            return;
+        }
+        if (direction > 0 && localRedo && editHistoryRef.current) {
+            editHistoryRef.current.redo();
+            return;
+        }
         const state = direction < 0 ? await window.api.undo() : await window.api.redo();
         setSession(state);
     };
@@ -240,11 +275,13 @@ function App() {
             event.preventDefault();
             if (session.busy) return;
             const forward = key === 'y' || event.shiftKey;
-            if (forward ? session.canRedo : session.canUndo) step(forward ? 1 : -1);
+            if (forward ? (localRedo || session.canRedo) : (localUndo || session.canUndo)) {
+                step(forward ? 1 : -1);
+            }
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [session.canUndo, session.canRedo, session.busy]);
+    });
 
     const save = async () => {
         const target = await window.api.selectSaveFile(`${session.name || 'documento'}.pdf`);
@@ -324,7 +361,7 @@ function App() {
                 <div className="flex items-center gap-1 ml-2">
                     <button
                         onClick={() => step(-1)}
-                        disabled={!session.canUndo || busy}
+                        disabled={!(localUndo || session.canUndo) || busy}
                         className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent"
                         title="Deshacer (Ctrl+Z)"
                     >
@@ -332,7 +369,7 @@ function App() {
                     </button>
                     <button
                         onClick={() => step(1)}
-                        disabled={!session.canRedo || busy}
+                        disabled={!(localRedo || session.canRedo) || busy}
                         className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent"
                         title="Rehacer (Ctrl+Y)"
                     >
@@ -434,6 +471,8 @@ function App() {
                             onScan={exportScanned}
                             lastOutput={lastOutput}
                             onOpenOutput={(path) => window.api.showInFolder(path)}
+                            historyRef={editHistoryRef}
+                            onHistoryChange={setEditHistory}
                         />
                     ) : tool === 'erase' ? (
                         <EraseTool
@@ -464,6 +503,20 @@ function App() {
                             onDni={(front, back) => window.api.doc({ op: 'dni', front, back })}
                             onScan={exportScanned}
                             onOpenOutput={(path) => window.api.showInFolder(path)}
+                            certInfo={certInfo}
+                            onCheckCertificate={(cert) => {
+                                setCertInfo(null);
+                                window.api.doc({ op: 'cert-info', cert });
+                            }}
+                            onDigitalSign={async (spec) => {
+                                const target = await window.api.selectSaveFile(
+                                    `${session.name || 'documento'}_firmado.pdf`);
+                                if (!target) return;
+                                setSignedOutput(null);
+                                setError(null);
+                                window.api.doc({ op: 'digital-sign', output: target, ...spec });
+                            }}
+                            signedOutput={signedOutput}
                         />
                     ) : (
                         <ExportTool

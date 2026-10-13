@@ -186,11 +186,13 @@ export interface ItemDraft extends EditorItem {
      * estirar la caja por un lateral.
      */
     wrap?: boolean;
+    /** Una imagen añadida en el editor: su fichero (o data URL) para el motor. */
+    src?: string;
 }
 
 export interface EngineEvent {
     op?: string;
-    event: 'progress' | 'complete' | 'error' | 'doc-ready' | 'editor-ready' | 'page-preview';
+    event: 'progress' | 'complete' | 'error' | 'doc-ready' | 'editor-ready' | 'page-preview' | 'cert-info';
     data: any;
 }
 
@@ -207,6 +209,34 @@ export interface PhoneLink {
     caducaEn: number;
 }
 
+/** Un certificado del almacén de Windows, como lo lista el proceso principal. */
+export interface StoreCertificate {
+    thumbprint: string;
+    name: string;
+    issuer: string;
+    email?: string;
+    notBefore: string;
+    notAfter: string;
+    expired: boolean;
+}
+
+/** Lo que el motor lee de un certificado (`cert-info`). */
+export interface CertificateInfo {
+    name: string;
+    issuer: string;
+    notBefore: string;
+    notAfter: string;
+    expired: boolean;
+    notYetValid?: boolean;
+    email?: string;
+    serial?: string;
+}
+
+/** Con qué se firma: un fichero .pfx/.p12 o un certificado instalado en Windows. */
+export type CertificateChoice =
+    | { kind: 'pfx'; path: string; password: string }
+    | { kind: 'store'; thumbprint: string };
+
 export interface ElectronAPI {
     sessionState: () => Promise<SessionState>;
     closeSession: () => Promise<SessionState>;
@@ -217,7 +247,8 @@ export interface ElectronAPI {
     edit: (spec: any) => void;
     selectFolder: () => Promise<string | null>;
     selectSaveFile: (defaultName: string) => Promise<string | null>;
-    selectFiles: (options?: { images?: boolean }) => Promise<string[]>;
+    selectFiles: (options?: { images?: boolean; certificate?: boolean }) => Promise<string[]>;
+    listCertificates: () => Promise<StoreCertificate[]>;
     saveTempImage: (dataUrl: string, name?: string) => Promise<string | null>;
 
     /** Enlace temporal para firmar desde el móvil por la red local. */

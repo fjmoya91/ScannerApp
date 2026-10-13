@@ -21,8 +21,10 @@ const api = {
     selectFolder: () => ipcRenderer.invoke('select-folder'),
     selectSaveFile: (defaultName: string) =>
         ipcRenderer.invoke('select-save-file', { defaultName }),
-    selectFiles: (options?: { images?: boolean }) =>
+    selectFiles: (options?: { images?: boolean; certificate?: boolean }) =>
         ipcRenderer.invoke('select-files', options ?? {}),
+    /** Certificados personales del almacén de Windows con los que se puede firmar */
+    listCertificates: () => ipcRenderer.invoke('list-certificates'),
     /** Deja una imagen dibujada en pantalla como fichero, para el motor */
     saveTempImage: (dataUrl: string, name?: string) =>
         ipcRenderer.invoke('save-temp-image', { dataUrl, name }),

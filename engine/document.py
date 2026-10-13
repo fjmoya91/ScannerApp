@@ -669,5 +669,11 @@ def run(spec_path, output_file=None):
                              spec.get("name", "documento"))
     elif op == "save-as":
         engine.save_as(spec["source"], out)
+    elif op == "digital-sign":
+        import digital_sign  # pyHanko solo se carga si hace falta
+        digital_sign.sign(spec, out)
+    elif op == "cert-info":
+        import digital_sign
+        digital_sign.cert_info(spec)
     else:
         raise Exception(f"Operación de documento desconocida: {op}")

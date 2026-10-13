@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { EditTool } from '../components/EditTool';
+import { useEffect, useRef, useState } from 'react';
+import { EditTool, EditHistory } from '../components/EditTool';
 import { EditorPage, FontFamily } from '../types';
 
 /**
@@ -33,6 +33,11 @@ const paragraph = (
     ...extra,
 });
 
+const LOGO = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">'
+    + '<rect width="200" height="100" rx="12" fill="#0ea5e9"/>'
+    + '<text x="100" y="62" font-family="Arial" font-size="34" font-weight="bold" fill="#fff" text-anchor="middle">LOGO</text></svg>');
+
 const PAGE: EditorPage = {
     index: 0,
     width: PAGE_WIDTH,
@@ -62,6 +67,7 @@ const PAGE: EditorPage = {
         + `<text x="42" y="421.2" font-family="Arial" font-size="10">aerotermia Panasonic 12 KW con</text>`
         + `<text x="42" y="434.4" font-family="Arial" font-size="10">aerotermo ariston de 200 litros</text>`
         + `<text x="420" y="408" font-family="Arial" font-size="10">1   13.000,45 €   13.000,45 €</text>`
+        + `<image href="${LOGO}" x="440" y="60" width="100" height="50"/>`
         + `<text x="42" y="520" font-family="Arial" font-size="10">Nota: incluye desmontaje y retirada</text>`
         + `<text x="42" y="533.2" font-family="Arial" font-size="10">de la caldera antigua.</text>`
         + `</svg>`),
@@ -109,6 +115,12 @@ const PAGE: EditorPage = {
         // Y uno con el salto puesto a mano, para «Texto seguido».
         paragraph('p0t7', 7, 42, 520, 162, 2, 13.2,
             'Nota: incluye desmontaje y retirada\nde la caldera antigua.', 10),
+        // Un logo, para probar las esquinas, copiar y alinear con imágenes.
+        {
+            id: 'p0i0', kind: 'image' as const, page: 0, order: 8, xref: 12,
+            x0: 440 / PAGE_WIDTH, y0: 60 / PAGE_HEIGHT, x1: 540 / PAGE_WIDTH, y1: 110 / PAGE_HEIGHT,
+            thumb: LOGO,
+        },
     ],
 };
 
@@ -124,6 +136,20 @@ export default function EditPlayground() {
     // Aquí no hay motor detrás: las descargas sólo dejan constancia de que se
     // pidieron, para poder ver cómo queda la barra.
     const [saved, setSaved] = useState<string | null>(null);
+    // Lo que en la app hace la barra de arriba: Ctrl+Z deshace lo no aplicado.
+    const history = useRef<EditHistory | null>(null);
+    const [canUndo, setCanUndo] = useState({ canUndo: false, canRedo: false });
+    useEffect(() => {
+        const onKey = (event: KeyboardEvent) => {
+            const focused = document.activeElement as HTMLElement | null;
+            if (!(event.ctrlKey || event.metaKey) || focused?.isContentEditable) return;
+            const key = event.key.toLowerCase();
+            if (key === 'z') { event.preventDefault(); history.current?.[event.shiftKey ? 'redo' : 'undo'](); }
+            if (key === 'y') { event.preventDefault(); history.current?.redo(); }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, []);
 
     return (
         <div className="min-h-screen bg-slate-50 p-6">
@@ -143,7 +169,12 @@ export default function EditPlayground() {
                 onScan={() => setSaved('documento_escaneado.pdf')}
                 lastOutput={saved}
                 onOpenOutput={(path) => setSaved(path)}
+                historyRef={history}
+                onHistoryChange={setCanUndo}
             />
+            <p className="mt-2 text-[11px] text-slate-400" data-testid="history">
+                deshacer: {String(canUndo.canUndo)} · rehacer: {String(canUndo.canRedo)}
+            </p>
             {ops && (
                 <pre className="mt-6 text-[11px] bg-slate-900 text-emerald-300 rounded-xl p-4 overflow-auto max-h-72">
                     {JSON.stringify(ops, null, 2)}

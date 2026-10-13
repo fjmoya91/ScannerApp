@@ -38,3 +38,24 @@ No, actualmente solo soportamos PDF, DOCX (Word) e Imágenes (JPG/PNG).
 
 **Me sale "Error de Conversión" en un Word.**
 Asegúrese de que el archivo Word no esté protegido con contraseña y que tenga Microsoft Word instalado y activado en su equipo.
+
+## Novedades 2.3
+
+### Editar (como en Acrobat Pro)
+- **Varios a la vez**: arrastra sobre una zona vacía de la página para seleccionar todo lo que toque el recuadro, o usa Mayús/Ctrl + clic para añadir o quitar. Lo seleccionado se mueve junto (arrastrando o con las flechas; Mayús = 10 px).
+- **Guías de alineación**: al mover, los bordes y el centro se pegan a los de los demás objetos y al centro de la página, y aparece una línea magenta. Mantén **Alt** para moverlo sin que se pegue.
+- **Alinear y distribuir**: con varios seleccionados, la barra ofrece alinear a la izquierda, centro, derecha, arriba, medio y abajo, y repartir con el mismo hueco (3 o más).
+- **Formato en bloque**: con varios textos seleccionados, la letra, el tamaño, el color, la negrita y la alineación se cambian en todos.
+- **Copiar, cortar, pegar y duplicar**: Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D (también con el botón derecho, que pega donde se hizo clic). Se puede pegar en otra página.
+- **Deshacer lo que aún no se ha aplicado**: Ctrl+Z / Ctrl+Y (y los botones de arriba) deshacen primero los cambios del editor y, cuando no queda ninguno, los del documento.
+- **Añadir imagen**: botón «Imagen» o soltar un PNG/JPG sobre la página. Las imágenes se estiran por cualquiera de sus cuatro esquinas sin deformarse.
+- **Zoom** (− / % / +, o Ctrl + rueda) y **contornos** para ver todas las cajas editables.
+
+### Firmar con certificado digital
+En «Firmar», pestaña **Certificado digital**:
+1. Elige el certificado: los instalados en Windows (FNMT, representación, DNIe…) o un archivo .pfx/.p12 con su contraseña.
+2. Arrastra sobre la página el recuadro de la firma (o un clic para ponerlo de tamaño normal), o marca «Firma invisible».
+3. Elige la apariencia (nombre, «Firmado digitalmente por…» con la fecha, o tu firma manuscrita), motivo y ubicación, y si quieres bloquear el documento o añadir sello de tiempo (necesita Internet).
+4. «Firmar y guardar…» crea un PDF firmado aparte (PAdES, SHA-256). El documento abierto sigue siendo editable; el firmado no debe modificarse o la firma dejará de ser válida.
+
+Con un certificado instalado la clave nunca sale de Windows: si está protegido con PIN (DNIe, tarjeta), Windows lo pedirá en su propia ventana.
