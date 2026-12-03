@@ -1,7 +1,7 @@
 {
     "name": "scanner-app",
     "productName": "Scanner App",
-    "version": "2.4.0",
+    "version": "2.5.0",
     "description": "Editor de documentos offline: unir, páginas, texto, firma y exportación",
     "main": "dist-electron/main.js",
     "scripts": {

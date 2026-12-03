@@ -7,6 +7,7 @@ import clsx from 'clsx';
 import { Box, CertificateChoice, CertificateInfo, DocPage, SignatureStyle } from '../types';
 import {
     CertBoxLayer, DigitalSignPanel, DigitalOptions, DEFAULT_DIGITAL, rememberedDigital,
+    rememberedPlacement, rememberPlacement, placementPage,
 } from './DigitalSign';
 import { SignaturePad } from './SignaturePad';
 import { PageNav } from './PageNav';
@@ -43,17 +44,22 @@ interface SignToolProps {
     }) => void;
     /** El último documento firmado con certificado. */
     signedOutput: { path: string; signer?: string } | null;
+    /**
+     * «Firmar PDF»: se abre ya en «Certificado digital», con el recuadro donde
+     * se puso la última vez, y se guarda solo con este nombre.
+     */
+    quickSaveName?: string | null;
 }
 
 export const SignTool: React.FC<SignToolProps> = ({
     pages, pageIndex, preview, loading, busy, onPageChange, stamped, lastOutput,
     onStamp, onDni, onScan, onOpenOutput,
-    certInfo, onCheckCertificate, onDigitalSign, signedOutput,
+    certInfo, onCheckCertificate, onDigitalSign, signedOutput, quickSaveName,
 }) => {
     // A mano (estampar un trazo) o con certificado (sellar el PDF, como
     // «Firmar con certificado» de Acrobat). La firma manuscrita cargada sirve
     // para las dos: con certificado puede ir dentro del sello.
-    const [mode, setMode] = useState<'hand' | 'cert'>('hand');
+    const [mode, setMode] = useState<'hand' | 'cert'>(() => (quickSaveName ? 'cert' : 'hand'));
     const [digital, setDigital] = useState<DigitalOptions>(() => {
         const { reason, location, lock, timestamp } = rememberedDigital();
         return {
@@ -62,7 +68,8 @@ export const SignTool: React.FC<SignToolProps> = ({
             lock: lock ?? false, timestamp: timestamp ?? false,
         };
     });
-    const [certBox, setCertBox] = useState<Box | null>(null);
+    const [certBox, setCertBox] = useState<Box | null>(
+        () => (quickSaveName ? rememberedPlacement()?.box ?? null : null));
     const [signature, setSignature] = useState<string | null>(null);
     const [signatureUrl, setSignatureUrl] = useState<string | null>(null);
     const [drawn, setDrawn] = useState<ExtractedInk | null>(null);
@@ -258,9 +265,34 @@ export const SignTool: React.FC<SignToolProps> = ({
 
     const name = (path: string | null) => path ? path.split(/[\\/]/).pop() : null;
 
+    /**
+     * «Firmar PDF» con sello recordado: se firma SOLO, una vez, en cuanto están
+     * el certificado de la última vez, su estilo y la página del sello. Sin
+     * recuadro recordado (la primera vez) no: se coloca y se pulsa «Firmar», y
+     * desde entonces los siguientes ya van solos.
+     */
+    const [panelLoaded, setPanelLoaded] = useState(false);
+    const autoSigned = useRef(false);
+    const autoPlacement = useRef(quickSaveName ? rememberedPlacement() : null);
+    useEffect(() => {
+        const placed = autoPlacement.current;
+        if (!placed || autoSigned.current || !panelLoaded || busy || loading) return;
+        if (mode !== 'cert' || !digital.cert || !certBox || !page) return;
+        if (page.index !== placementPage(placed, pages.length)) return;
+        autoSigned.current = true;
+        signDigitally();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [panelLoaded, busy, loading, mode, digital.cert, certBox, page, pages.length]);
+
     const signDigitally = () => {
         if (!digital.cert || !page) return;
         if (!digital.invisible && !certBox) return;
+        if (certBox && !digital.invisible) {
+            rememberPlacement({
+                box: certBox, page: page.index,
+                last: pages.length > 1 && page.index === pages.length - 1,
+            });
+        }
         const { style } = digital;
         onDigitalSign({
             cert: digital.cert,
@@ -392,6 +424,8 @@ export const SignTool: React.FC<SignToolProps> = ({
                         onSign={signDigitally}
                         signed={signedOutput}
                         onOpenOutput={onOpenOutput}
+                        saveName={quickSaveName}
+                        onLoaded={() => setPanelLoaded(true)}
                     />
                 ) : (<>
                 <div>

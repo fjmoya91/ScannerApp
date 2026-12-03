@@ -7,9 +7,10 @@ import { SignTool } from './components/SignTool';
 import { ExportTool } from './components/ExportTool';
 import { EraseTool } from './components/EraseTool';
 import {
-    CertificateInfo, DocInfo, EditorData, EngineEvent, EraseBatch, EraseBox, PagePreview, Progress,
-    SessionState,
+    CertificateInfo, DocInfo, EditorData, EngineEvent, EraseBatch, EraseBox, LaunchRequest, PagePreview,
+    Progress, SessionState,
 } from './types';
+import { placementPage, rememberedPlacement } from './components/DigitalSign';
 import {
     Files, Type, PenTool, Download, Undo2, Redo2, Plus, X, Loader2, AlertTriangle, Save, Eraser,
 } from 'lucide-react';
@@ -56,6 +57,16 @@ function App() {
     // documento firmado (que es un fichero aparte, no una versión).
     const [certInfo, setCertInfo] = useState<(CertificateInfo & { error?: undefined }) | { error: string } | null>(null);
     const [signedOutput, setSignedOutput] = useState<{ path: string; signer?: string } | null>(null);
+    // «Firmar PDF»: el original abierto para firmar, y dónde irá el firmado
+    // (`<nombre>_fdo.pdf` a su lado). Mientras lo haya, se firma sin diálogo.
+    const [quick, setQuick] = useState<{ source: string; target: string } | null>(null);
+    // Lanzada para firmar (`?firmar=1`, ver main.ts): hasta que el documento
+    // está abierto se enseña «Firmar PDF», no la pantalla de inicio. Se apaga
+    // al abrirse, o si no llega a abrirse nada (cancelado, error).
+    const [awaitingSign, setAwaitingSign] = useState(
+        () => new URLSearchParams(window.location.search).has('firmar'));
+    // Al llegar la lista de páginas, ir a la del sello de la última vez.
+    const jumpToSeal = useRef(false);
     // Zonas mandadas a borrar que el motor aún no ha devuelto, en el orden en
     // que se mandaron: la cola del proceso principal las atiende en ese orden,
     // así que cada aviso de «hecho» corresponde a la primera.
@@ -163,14 +174,44 @@ function App() {
                         break;
                     }
                     setError(event.data?.message ?? 'Error desconocido');
+                    // Si el PDF a firmar no se pudo abrir, el error se lee en
+                    // la pantalla de inicio, no en una espera que no acaba.
+                    setAwaitingSign(false);
                     // Lo que se pintó a la espera no llegó a borrarse.
                     if (event.op === 'erase') setPendingErase([]);
                     break;
             }
         });
 
+        // Lanzada con un PDF («Firmar PDF», soltarlo en el acceso directo,
+        // «Abrir con»), o vuelta a lanzar así con la app ya abierta.
+        const onLaunch = async (request: LaunchRequest | null) => {
+            if (!request?.path) { setAwaitingSign(false); return; }
+            if (!(await window.api.confirmDiscard())) { setAwaitingSign(false); return; }
+            // Con la app ya abierta en la pantalla de inicio, tampoco se enseña.
+            if (request.sign) setAwaitingSign(true);
+            const name = (request.path.split(/[\\/]/).pop() ?? 'Documento').replace(/\.[^/.]+$/, '');
+            const target = request.sign ? await window.api.signedPathFor(request.path) : null;
+            openDocument([request.path], name,
+                request.sign && target ? { source: request.path, target } : null);
+        };
+        window.api.launchRequest().then(onLaunch).catch(() => setAwaitingSign(false));
+        window.api.onLaunchRequest(onLaunch);
+
         return () => window.api.removeListeners();
     }, []);
+
+    // El documento ya está (o ya se ven sus páginas): fuera la espera. Las dos,
+    // porque relanzar con otro documento abierto no cambia `session.open`.
+    useEffect(() => {
+        if (session.open || info) setAwaitingSign(false);
+    }, [session.open, info]);
+
+    useEffect(() => {
+        if (!info || !jumpToSeal.current) return;
+        jumpToSeal.current = false;
+        setPageIndex(placementPage(rememberedPlacement(), info.pageCount));
+    }, [info]);
 
     // A new version of the document: refresh the page list if nobody did
     useEffect(() => {
@@ -207,14 +248,17 @@ function App() {
     }, [tool, pageIndex, session.path, session.open]);
 
     // -------------------------------------------------------------- actions
-    const openDocument = (paths: string[], name: string) => {
+    const openDocument = (paths: string[], name: string,
+        quickSign: { source: string; target: string } | null = null) => {
         setError(null);
         setWarnings([]);
         setLastOutput(null);
         setSignedOutput(null);
         showInfo(null);
         setPageIndex(0);
-        setTool('pages');
+        setQuick(quickSign);
+        jumpToSeal.current = !!quickSign;
+        setTool(quickSign ? 'sign' : 'pages');
         window.api.doc({ op: 'load', sources: paths }, name);
     };
 
@@ -310,6 +354,25 @@ function App() {
     };
 
     // --------------------------------------------------------------- render
+    if (!session.open && awaitingSign) {
+        return (
+            <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-5 p-8">
+                <div className="w-20 h-20 rounded-2xl bg-indigo-50 text-indigo-600 ring-1 ring-indigo-100
+                                flex items-center justify-center shadow-sm">
+                    <PenTool className="w-10 h-10" />
+                </div>
+                <div className="text-center">
+                    <h1 className="text-3xl font-bold text-slate-800 tracking-tight">Firmar PDF</h1>
+                    <p className="text-slate-500 mt-1">Con tu certificado digital</p>
+                </div>
+                <div className="flex items-center gap-2 text-slate-500">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>{progress?.message || 'Abriendo el documento…'}</span>
+                </div>
+            </div>
+        );
+    }
+
     if (!session.open) {
         return (
             <div className="min-h-screen bg-slate-50 p-8">
@@ -509,14 +572,19 @@ function App() {
                                 window.api.doc({ op: 'cert-info', cert });
                             }}
                             onDigitalSign={async (spec) => {
-                                const target = await window.api.selectSaveFile(
-                                    `${session.name || 'documento'}_firmado.pdf`);
+                                // «Firmar PDF» guarda solo junto al original, con
+                                // el nombre libre de AHORA (sin pisar nada).
+                                const target = quick
+                                    ? await window.api.signedPathFor(quick.source)
+                                    : await window.api.selectSaveFile(
+                                        `${session.name || 'documento'}_firmado.pdf`);
                                 if (!target) return;
                                 setSignedOutput(null);
                                 setError(null);
                                 window.api.doc({ op: 'digital-sign', output: target, ...spec });
                             }}
                             signedOutput={signedOutput}
+                            quickSaveName={quick ? quick.target.split(/[\\/]/).pop() : null}
                         />
                     ) : (
                         <ExportTool

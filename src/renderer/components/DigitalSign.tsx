@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
     ShieldCheck, KeyRound, FileKey2, RefreshCw, Loader2, Lock, Clock, Check,
-    AlertTriangle, FolderOpen, EyeOff, BadgeCheck, Pencil, Plus, Trash2, ImagePlus, X,
+    AlertTriangle, FolderOpen, EyeOff, BadgeCheck, Pencil, Plus, Trash2, ImagePlus, X, FileCheck2,
 } from 'lucide-react';
 import clsx from 'clsx';
 import {
@@ -84,6 +84,36 @@ function remember(options: DigitalOptions) {
             lock: options.lock, timestamp: options.timestamp, thumbprint,
         }));
     } catch { /* sin memoria, no pasa nada */ }
+}
+
+/**
+ * Dónde se puso el sello la última vez: el recuadro y la página (la primera,
+ * la última o la n.º). «Firmar PDF» lo deja ya puesto, así que un documento
+ * del mismo tipo que el anterior se firma con un solo clic.
+ */
+const PLACEMENT = 'scannerapp.digital.recuadro';
+
+export interface RememberedPlacement { box: Box; page: number; last: boolean }
+
+export function rememberedPlacement(): RememberedPlacement | null {
+    try {
+        const data = JSON.parse(localStorage.getItem(PLACEMENT) ?? 'null');
+        const box = data?.box;
+        if (!box || ![box.x0, box.y0, box.x1, box.y1].every((n) => typeof n === 'number')) return null;
+        return { box, page: Number(data.page) || 0, last: !!data.last };
+    } catch {
+        return null;
+    }
+}
+
+export function rememberPlacement(value: RememberedPlacement) {
+    try { localStorage.setItem(PLACEMENT, JSON.stringify(value)); } catch { /* sin memoria */ }
+}
+
+/** La página donde va el sello en un documento de `pageCount` páginas. */
+export function placementPage(value: RememberedPlacement | null, pageCount: number) {
+    if (!value || pageCount < 1) return 0;
+    return value.last ? pageCount - 1 : Math.min(value.page, pageCount - 1);
 }
 
 /** La fecha como la escribe Acrobat en el sello: 2026.10.13 12:34:56 +02'00' */
@@ -527,10 +557,18 @@ interface PanelProps {
     onSign: () => void;
     signed: { path: string; signer?: string } | null;
     onOpenOutput: (path: string) => void;
+    /**
+     * «Firmar PDF»: se guarda solo, junto al original, con este nombre. Sin él,
+     * se pregunta dónde con el diálogo de guardar.
+     */
+    saveName?: string | null;
+    /** Ya están cargados el certificado de la última vez y su estilo. */
+    onLoaded?: () => void;
 }
 
 export const DigitalSignPanel: React.FC<PanelProps> = ({
     busy, options, onChange, placed, hand, certInfo, onCheck, onSign, signed, onOpenOutput,
+    saveName, onLoaded,
 }) => {
     const [store, setStore] = useState<StoreCertificate[] | null>(null);
     const [loadingStore, setLoadingStore] = useState(false);
@@ -568,16 +606,18 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
     };
 
     useEffect(() => {
-        loadStore();
         // Los estilos guardados, y el que se usó la última vez.
-        (async () => {
+        const loadStyles = async () => {
             try {
                 const data = await window.api.loadSignatureStyles();
                 setStyles(data.styles);
                 const pick = data.styles.find(s => s.id === data.current);
                 if (pick) onChange({ style: pick });
             } catch { /* sin estilos guardados: el estándar */ }
-        })();
+        };
+        // «Firmar PDF» firma solo, pero no antes de tener las dos cosas: sin
+        // el estilo saldría el sello estándar en vez del de siempre.
+        Promise.all([loadStore(), loadStyles()]).finally(() => onLoaded?.());
         // Una vez al abrir el panel.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
@@ -887,12 +927,17 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                 )}
             >
                 {busy ? <Loader2 className="w-5 h-5 animate-spin" /> : <ShieldCheck className="w-5 h-5" />}
-                Firmar y guardar…
+                {saveName ? 'Firmar' : 'Firmar y guardar…'}
             </button>
             {!busy && !ready && (
                 <p className="text-[11px] text-slate-400 text-center -mt-2">
                     {!options.cert ? 'Elige un certificado.'
                         : 'Dibuja en la página el recuadro de la firma (o marca «invisible»).'}
+                </p>
+            )}
+            {saveName && !signed && (
+                <p className="text-[11px] text-slate-400 text-center -mt-2">
+                    Se guarda junto al original como <strong>{saveName}</strong>.
                 </p>
             )}
 
@@ -906,12 +951,20 @@ export const DigitalSignPanel: React.FC<PanelProps> = ({
                         Se guardó como <strong>{fileName(signed.path)}</strong>. Si alguien
                         lo modifica, la firma dejará de ser válida.
                     </p>
-                    <button
-                        onClick={() => onOpenOutput(signed.path)}
-                        className="mt-2 w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-700 bg-white border border-emerald-300 hover:bg-emerald-100 transition-colors"
-                    >
-                        <FolderOpen className="w-3.5 h-3.5" /> Ver en la carpeta
-                    </button>
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                        <button
+                            onClick={() => window.api.openPath(signed.path)}
+                            className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-700 bg-white border border-emerald-300 hover:bg-emerald-100 transition-colors"
+                        >
+                            <FileCheck2 className="w-3.5 h-3.5" /> Abrir
+                        </button>
+                        <button
+                            onClick={() => onOpenOutput(signed.path)}
+                            className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-emerald-700 bg-white border border-emerald-300 hover:bg-emerald-100 transition-colors"
+                        >
+                            <FolderOpen className="w-3.5 h-3.5" /> Ver en la carpeta
+                        </button>
+                    </div>
                 </div>
             )}
 

@@ -44,3 +44,37 @@ $Shortcut.Save()
 
 Write-Host "Acceso directo creado en: $ShortcutPath"
 Write-Host "Apunta a: $Target"
+
+# «Firmar PDF»: la misma app, lanzada con --firmar. Pregunta el PDF nada mas
+# abrir y va directa a «Certificado digital», con el recuadro de la ultima vez;
+# el firmado se guarda solo junto al original como <nombre>_fdo.pdf. Soltar un
+# PDF ENCIMA del icono lo abre sin preguntar. Ctrl+Alt+F lo lanza desde donde sea
+# (el atajo solo vale en un acceso directo del escritorio o del menu Inicio).
+$SignPath = "$DesktopPath\Firmar PDF.lnk"
+if (Test-Path $SignPath) { Remove-Item $SignPath }
+$Sign = $WshShell.CreateShortcut($SignPath)
+$Sign.TargetPath = $Target
+$Sign.Arguments = "--firmar"
+$Sign.WorkingDirectory = Split-Path $Target
+$Sign.IconLocation = "$Target,0"
+$Sign.Hotkey = "CTRL+ALT+F"
+$Sign.Description = "Firmar un PDF con certificado digital (Scanner App)"
+$Sign.Save()
+
+Write-Host "Acceso directo creado en: $SignPath  (Ctrl+Alt+F)"
+
+# «Firmar con certificado» en el boton derecho de cualquier PDF del Explorador:
+# lo mismo que soltarlo sobre «Firmar PDF». Va en HKCU (solo este usuario, sin
+# permisos de administrador) y bajo SystemFileAssociations\.pdf, que vale sea cual
+# sea el programa que abre los PDF (Adobe, Edge...) sin tocar esa asociacion.
+# MultiSelectModel=Single: con varios PDF seleccionados no sale, porque el Explorador
+# lanzaria la app una vez por fichero y cada uno interrumpiria la firma del anterior.
+# En Windows 11 sale en «Mostrar mas opciones» (o Mayus + clic derecho).
+$Verb = "HKCU:\Software\Classes\SystemFileAssociations\.pdf\shell\ScannerAppFirmar"
+New-Item -Path "$Verb\command" -Force | Out-Null
+Set-ItemProperty -Path $Verb -Name "MUIVerb" -Value "Firmar con certificado"
+Set-ItemProperty -Path $Verb -Name "Icon" -Value "$Target,0"
+Set-ItemProperty -Path $Verb -Name "MultiSelectModel" -Value "Single"
+Set-ItemProperty -Path "$Verb\command" -Name "(default)" -Value "`"$Target`" --firmar `"%1`""
+
+Write-Host "Boton derecho de los PDF: 'Firmar con certificado'"

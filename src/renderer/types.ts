@@ -269,6 +269,12 @@ export type CertificateChoice =
     | { kind: 'pfx'; path: string; password: string }
     | { kind: 'store'; thumbprint: string };
 
+/** Con qué se lanzó la app: `--firmar` (acceso directo «Firmar PDF») y/o un PDF. */
+export interface LaunchRequest {
+    sign: boolean;
+    path: string | null;
+}
+
 export interface ElectronAPI {
     sessionState: () => Promise<SessionState>;
     closeSession: () => Promise<SessionState>;
@@ -290,6 +296,9 @@ export interface ElectronAPI {
     phoneSignStop: () => Promise<boolean>;
     onPhoneSignature: (callback: (data: { dataUrl: string; instrumento: string }) => void) => void;
     offPhoneSignature: () => void;
+    launchRequest: () => Promise<LaunchRequest | null>;
+    onLaunchRequest: (callback: (data: LaunchRequest) => void) => void;
+    signedPathFor: (source: string) => Promise<string>;
     openPath: (targetPath: string) => Promise<boolean>;
     showInFolder: (targetPath: string) => Promise<boolean>;
     onEngineEvent: (callback: (data: EngineEvent) => void) => void;

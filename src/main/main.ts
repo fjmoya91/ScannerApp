@@ -62,10 +62,17 @@ function createWindow() {
         }
     })
 
+    // Lanzada para firmar («Firmar PDF», botón derecho): la página lo sabe desde
+    // el primer pintado por la URL, y en vez de la pantalla de inicio enseña
+    // «Firmar PDF» mientras se abre el documento. Preguntarlo por IPC llega
+    // tarde: daba unos segundos de pantalla de inicio que confundían.
+    const query: Record<string, string> = pendingLaunch?.sign ? { firmar: '1' } : {}
     if (VITE_DEV_SERVER_URL) {
-        win.loadURL(VITE_DEV_SERVER_URL)
+        const url = new URL(VITE_DEV_SERVER_URL)
+        for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
+        win.loadURL(url.toString())
     } else {
-        win.loadFile(join(process.env.DIST || '', 'index.html'))
+        win.loadFile(join(process.env.DIST || '', 'index.html'), { query })
     }
 }
 
@@ -130,10 +137,86 @@ function serveFonts() {
     })
 }
 
-app.whenReady().then(() => {
-    serveFonts()
-    createWindow()
+// ---------------------------------------------------------------------------
+// «Firmar PDF»: abrir la app directamente en la firma con certificado
+//
+// El acceso directo lanza `Scanner App.exe --firmar`: sin ruta, la app abre el
+// selector de PDF nada más arrancar; con ruta (un PDF soltado encima del acceso
+// directo, o «Firmar con certificado» del menú del Explorador) lo abre ya. Una
+// ruta de PDF sin `--firmar` («Abrir con») abre el documento sin más.
+
+interface LaunchRequest { sign: boolean; path: string | null }
+
+function parseLaunch(argv: string[]): LaunchRequest | null {
+    const sign = argv.some((arg) => arg.toLowerCase() === '--firmar')
+    // argv[0] es el ejecutable; en desarrollo, argv[1] es la carpeta de la app.
+    const file = argv.slice(1).find((arg) => !arg.startsWith('-')
+        && /\.pdf$/i.test(arg) && existsSync(arg))
+    if (!sign && !file) return null
+    return { sign, path: file ? resolve(file) : null }
+}
+
+/** Lo que pidió el arranque, hasta que el renderer lo recoge (una sola vez). */
+let pendingLaunch = parseLaunch(process.argv)
+
+/** Completa la petición: si falta el PDF, lo pregunta. */
+async function resolveLaunch(request: LaunchRequest, fresh: boolean) {
+    if (request.path || !request.sign) return request
+    if (!win) return null
+    const result = await dialog.showOpenDialog(win, {
+        title: 'Firmar PDF con certificado',
+        properties: ['openFile'],
+        filters: [{ name: 'PDF', extensions: ['pdf'] }],
+    })
+    if (result.canceled || !result.filePaths[0]) {
+        // La app se abrió SOLO para firmar: sin documento, no pinta nada abierta.
+        if (fresh) app.quit()
+        return null
+    }
+    return { sign: true, path: result.filePaths[0] }
+}
+
+ipcMain.handle('launch-request', async () => {
+    const request = pendingLaunch
+    pendingLaunch = null
+    return request ? resolveLaunch(request, true) : null
 })
+
+/**
+ * Un nombre libre junto al original: `<nombre>_fdo.pdf`, como el resto de
+ * firmados de la casa; si ya existe, `<nombre>_fdo (2).pdf`… Nunca se pisa nada.
+ */
+ipcMain.handle('signed-path', (_e, { source }: { source: string }) => {
+    const folder = dirname(source)
+    const base = basename(source, extname(source))
+    let target = join(folder, `${base}_fdo.pdf`)
+    for (let n = 2; existsSync(target); n++) target = join(folder, `${base}_fdo (${n}).pdf`)
+    return target
+})
+
+// Una sola ventana: la app es de un documento, y dos procesos sobre la misma
+// carpeta de datos pierden lo recordado (certificado, estilo, recuadro). Volver
+// a lanzarla —el acceso directo con la app ya abierta— trae la que hay delante
+// y le pasa el PDF.
+const singleInstance = app.requestSingleInstanceLock()
+if (!singleInstance) {
+    app.quit()
+} else {
+    app.on('second-instance', async (_event, argv) => {
+        if (!win) return
+        if (win.isMinimized()) win.restore()
+        win.focus()
+        const request = parseLaunch(argv)
+        if (!request) return
+        const resolved = await resolveLaunch(request, false)
+        if (resolved) win?.webContents.send('launch-request', resolved)
+    })
+
+    app.whenReady().then(() => {
+        serveFonts()
+        createWindow()
+    })
+}
 
 // ---------------------------------------------------------------------------
 // The working document

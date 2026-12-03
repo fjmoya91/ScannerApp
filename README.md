@@ -147,6 +147,40 @@ Electron: `npx vite --mode browser` y `http://localhost:5175/?erase`.
 - **Anexo DNI**: añade una página final con el anverso y el reverso, recortados y
   enderezados automáticamente con visión artificial (OpenCV).
 
+#### «Firmar PDF»: firmar con certificado en un paso
+Un acceso directo aparte en el escritorio, **«Firmar PDF»** (`Ctrl+Alt+F`), lanza la app con
+`--firmar`. Sustituye a abrir el PDF en Adobe y firmar a mano:
+
+- Pregunta el PDF nada más abrir (o se suelta el PDF **encima del icono** y no pregunta) y
+  entra directa en **Firmar → Certificado digital**, en la página donde se firmó la última vez.
+  Mientras el motor abre el documento (unos 3 s) se ve «Firmar PDF · Abriendo el documento…»,
+  nunca la pantalla de inicio: la ventana nace con `?firmar=1` en la URL (`createWindow`).
+- **La primera vez** se dibuja el recuadro y se pulsa «Firmar». Ese recuadro (posición,
+  página, o «la última» si era la última de un documento de varias) queda guardado
+  (`scannerapp.digital.recuadro` en el `localStorage`).
+- **Desde la segunda**, con el recuadro guardado, el certificado y el estilo ya cargados,
+  **firma sola** al abrir, una vez por documento, y guarda **sin preguntar** junto al
+  original como `<nombre>_fdo.pdf` (la convención de la casa); si ya existe, `_fdo (2).pdf`,
+  nunca pisa. Al acabar: «Abrir» o «Ver en la carpeta». Para cambiar el sitio de la firma
+  basta moverla y firmar a mano: se recuerda la nueva.
+- La firma lleva la **hora real** del equipo (y el sello de tiempo, si está activado). La
+  app no admite antedatar.
+- **Una sola instancia**: si la app ya está abierta, el acceso directo reutiliza esa ventana
+  (`second-instance`). Dos procesos a la vez compartirían el `localStorage` y uno perdería lo
+  que guarda el otro.
+- También en el **botón derecho de cualquier PDF** del Explorador: «Firmar con certificado».
+  En este PC sale al primer clic porque el 03/12/2026 se puso el **menú clásico** de Windows
+  (a petición de Fran: el menú moderno de Windows 11 solo admite extensiones empaquetadas y
+  firmadas, y lo demás lo esconde en «Mostrar más opciones»). Es la clave vacía
+  `HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32`; se
+  deshace borrando `…\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}` y reiniciando el
+  Explorador. Sin ella, la opción sigue en «Mostrar más opciones». La opción de firmar es
+  una entrada en `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\ScannerAppFirmar` que deja
+  `create_shortcut.ps1`: solo para este usuario y sin cambiar qué programa abre los PDF. Con
+  varios PDF seleccionados no aparece (se firman de uno en uno).
+- El código: `parseLaunch`/`resolveLaunch` y el IPC `launch-request`/`signed-path` en
+  [main.ts](src/main/main.ts); la firma automática, en [SignTool.tsx](src/renderer/components/SignTool.tsx).
+
 #### Firmar desde el móvil
 El PC levanta un servidor mínimo **mientras dura el enlace** ([signServer.ts](src/main/signServer.ts)),
 enseña un QR, y el teléfono abre la hoja de firma en su navegador.
@@ -333,10 +367,15 @@ npm run dev
 npm run build
 ```
 Genera `dist/win-unpacked/Scanner App.exe` (portable) y `dist/Scanner App Setup X.Y.Z.exe`
-(instalador). Para dejar el acceso directo en el escritorio:
+(instalador). Para dejar los accesos directos en el escritorio («ScannerApp» y «Firmar PDF»,
+`Ctrl+Alt+F`) y el «Firmar con certificado» del botón derecho, **después de cada compilación**:
 ```bash
 powershell -ExecutionPolicy Bypass -File create_shortcut.ps1
 ```
+Desde la app de escritorio de Claude, que es un paquete MSIX, lo que escribe en el registro
+(`HKCU`) puede quedarse en el registro privado de Claude, que el Explorador no ve. Por eso se
+lanza fuera de ella: desde una PowerShell normal, o con
+`Invoke-CimMethod Win32_Process Create`, como se hizo el 02/12/2026.
 
 ## 📖 Documentación adicional
 - [Guía para Desarrolladores](docs/DEVELOPER_GUIDE.md)

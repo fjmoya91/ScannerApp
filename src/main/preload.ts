@@ -39,6 +39,16 @@ const api = {
     },
     offPhoneSignature: () => ipcRenderer.removeAllListeners('phone-signature'),
 
+    // ---- «Firmar PDF» ----
+    /** El PDF con el que se lanzó la app (`--firmar`, «Abrir con»), una sola vez. */
+    launchRequest: () => ipcRenderer.invoke('launch-request'),
+    /** El mismo aviso, cuando se vuelve a lanzar con la app ya abierta. */
+    onLaunchRequest: (callback: (data: any) => void) => {
+        ipcRenderer.on('launch-request', (_e, data) => callback(data))
+    },
+    /** Dónde guardar el firmado: `<nombre>_fdo.pdf` junto al original, sin pisar. */
+    signedPathFor: (source: string) => ipcRenderer.invoke('signed-path', { source }),
+
     openPath: (targetPath: string) => ipcRenderer.invoke('open-path', { targetPath }),
     showInFolder: (targetPath: string) => ipcRenderer.invoke('show-in-folder', { targetPath }),
 
@@ -52,6 +62,7 @@ const api = {
     removeListeners: () => {
         ipcRenderer.removeAllListeners('engine-event')
         ipcRenderer.removeAllListeners('session-changed')
+        ipcRenderer.removeAllListeners('launch-request')
     },
 }
 
